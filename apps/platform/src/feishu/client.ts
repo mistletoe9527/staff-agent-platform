@@ -1,6 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import * as Lark from '@larksuiteoapi/node-sdk';
-import { fromHistory, listHistory, normalizeMessage } from './messages.js';
+import { fromHistory, listHistory, normalizeMessage, validImageKey } from './messages.js';
+import { readImageStream } from './images.js';
 import type { Config } from '../config.js';
 import type { Logger } from '../util/logger.js';
 
@@ -20,6 +21,8 @@ export interface IncomingMessage {
   revoked?: boolean;
   edited?: boolean;
   messageType: string;
+  /** 只在飞书收件及下载时使用。群缓存只记录数量和摘要。 */
+  imageKeys?: string[];
   text: string;
   senderOpenId: string;
   /** 被 @ 的人的 open_id 列表（不含机器人自己） */
@@ -101,6 +104,7 @@ export interface FeishuPort {
   history?(chatId: string, since: number, until: number, threads: string[]): AsyncIterable<IncomingMessage>;
   /** 只有明确撤回或删除时返回 null。网络和鉴权错误由调用方按暂不可核验处理。 */
   getHistoryMessage?(chatId: string, messageId: string): Promise<IncomingMessage | null>;
+  getMessageImage?(messageId: string, key: string): Promise<Buffer>;
   start(): Promise<void>;
   stop(): void;
   connectionState(): string;
@@ -176,8 +180,16 @@ export class FeishuClient implements FeishuPort {
     if (response.code || !item || item.chat_id !== chatId) throw new Error('无法核验指定群消息');
     if (item.deleted) return null;
     const message = fromHistory(item, bot);
-    if (!message || (!message.edited && !message.text)) throw new Error('无法核验群消息内容');
+    if (!message || (!message.edited && !message.text && !message.imageKeys?.length)) throw new Error('无法核验群消息内容');
     return message;
+  }
+
+  async getMessageImage(messageId: string, key: string): Promise<Buffer> {
+    if (!validImageKey(key) || !/^[a-zA-Z0-9_-]{1,128}$/.test(messageId)) throw new Error('图片标识无效');
+    const resource = await this.client.im.v1.messageResource.get({
+      params: { type: 'image' }, path: { message_id: messageId, file_key: key },
+    });
+    return readImageStream(resource.getReadableStream(), resource.headers?.['content-length']);
   }
 
   /** 建立飞书长连接。不依赖公网回调地址，容器在内网即可。 */

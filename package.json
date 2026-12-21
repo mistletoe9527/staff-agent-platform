@@ -1,7 +1,7 @@
 {
   "name": "staff-agent-platform",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "企业私有化个人 Agent 平台：飞书下发任务，本地 Agent 执行，平台统一观测",
   "type": "module",
   "engines": {
@@ -12,7 +12,7 @@
     "build": "pnpm -r build",
     "dev": "pnpm --filter @staff-agent/platform dev",
     "dev:web": "pnpm --filter @staff-agent/web dev",
-    "test": "node --import tsx --test apps/platform/test/stream.test.ts apps/platform/test/tasks.test.ts packages/bridge/test/tasks.test.ts packages/bridge/test/roundtrip.test.ts",
+    "test": "node --import tsx --test apps/platform/test/stream.test.ts apps/platform/test/tasks.test.ts apps/platform/test/images.test.ts packages/bridge/test/tasks.test.ts packages/bridge/test/roundtrip.test.ts",
     "typecheck": "pnpm -r typecheck",
     "db:migrate": "pnpm --filter @staff-agent/platform migrate",
     "bridge": "pnpm --filter @staff-agent/bridge dev",

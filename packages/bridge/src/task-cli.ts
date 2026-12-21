@@ -9,6 +9,8 @@ import { sendTaskAction, taskError } from './task-channel.js';
 import { WakeOutbox } from './task-wakes.js';
 
 interface Options {
+  messageId?: string;
+  index?: number;
   text?: string;
   textFile?: string;
   requestId?: string;
@@ -43,7 +45,7 @@ async function execute(action: string, explicitTask: string | undefined, options
     if (fields.text !== undefined) return invalid('--text 和 --text-file 不能同时使用');
     fields.text = readFileSync(textFile === '-' ? 0 : textFile, 'utf8');
   }
-  if (!['context', 'messages', 'search'].includes(action)) fields.requestId ??= randomUUID();
+  if (!['context', 'messages', 'search', 'image'].includes(action)) fields.requestId ??= randomUUID();
   return sendTaskAction(path, { taskId, action, ...fields });
 }
 
@@ -55,6 +57,7 @@ export function registerTaskCommands(program: Command): void {
     },
   });
   const descriptions = {
+    image: '取当前任务关联图片到本轮私有目录，图片序号从 1 开始',
     context: '读取任务、问题和答复', messages: '按群内序号分页检索', search: '按关键词搜索上下文',
     ask: '在原会话提问并暂停', progress: '向原会话反馈进度', suspend: '等待外部执行并释放当前运行',
     waiting: '检查指定外部等待轮次是否仍有效', expire: '报告澄清窗口已过且已核验实际影响',
@@ -65,7 +68,10 @@ export function registerTaskCommands(program: Command): void {
   for (const [action, description] of Object.entries(descriptions)) {
     const external = action === 'wake' || action === 'waiting';
     const command = task.command(action + (external ? ' <taskId>' : ' [taskId]')).description(description);
-    if (action === 'messages' || action === 'search') {
+    if (action === 'image') {
+      command.requiredOption('--message-id <id>', '任务原文、关联图片或有效答复的消息 ID')
+        .option('--index <n>', '消息内的图片序号，默认 1', Number);
+    } else if (action === 'messages' || action === 'search') {
       command.option('--before <seq>', '早于指定序号', Number)
         .option('--after <seq>', '晚于指定序号', Number)
         .option('--limit <n>', '返回条数，1 到 100', Number)

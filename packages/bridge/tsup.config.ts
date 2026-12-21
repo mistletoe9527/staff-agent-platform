@@ -12,5 +12,5 @@ export default defineConfig({
   clean: true,
   splitting: false,
   sourcemap: true,
-  noExternal: ['@staff-agent/shared'],
+  noExternal: ['@staff-agent/shared', 'jose'],
 });

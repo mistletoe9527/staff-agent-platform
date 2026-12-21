@@ -19,11 +19,11 @@ import { RunNotifier } from '../src/services/run-notifier.js';
 import { EnrollService } from '../src/services/enroll-service.js';
 import { registerBridgeRoutes } from '../src/http/routes-bridge.js';
 
-export async function setup(verifyTask?: (id: string) => Promise<boolean>, memberMentions = '', chatId = 'chat') {
+export async function setup(verifyTask?: (id: string) => Promise<boolean>, memberMentions = '', chatId = 'chat', imageChats = '') {
   const db = new DatabaseSync(':memory:');
   ensureSchema(db);
   assert.deepEqual(ensureSchema(db), []);
-  const config = loadConfig({ADMIN_PASSWORD:'test-password', FEISHU_ENABLED:'false', POLL_HOLD_MS:'2', TASK_CHAT_IDS:chatId, TASK_MEMBER_MENTION_CHAT_IDS:memberMentions});
+  const config = loadConfig({ADMIN_PASSWORD:'test-password', FEISHU_ENABLED:'false', POLL_HOLD_MS:'2', TASK_CHAT_IDS:chatId, TASK_MEMBER_MENTION_CHAT_IDS:memberMentions, TASK_IMAGE_CHAT_IDS:imageChats});
   const logger = createLogger('error');
   const token = randomUUID();
   const device = upsertDevice(db, {machineId:'test-device',machineName:'test',runtime:'pi'});
@@ -42,7 +42,7 @@ export async function setup(verifyTask?: (id: string) => Promise<boolean>, membe
     },
   });
   const inbox = new Inbox(db);
-  const router = new TaskRouter(db,inbox,new Set(config.TASK_MEMBER_MENTION_CHAT_IDS));
+  const router = new TaskRouter(db,inbox,new Set(config.TASK_MEMBER_MENTION_CHAT_IDS), new Set(config.TASK_IMAGE_CHAT_IDS));
   const outbox = new TaskOutbox(db,client,logger);
   const stream = new ChatStream({
     db,client,logger,chatIds:config.TASK_CHAT_IDS,onMessage:m=>router.receive(m),onInvalidate:m=>router.invalidate(m),
@@ -51,7 +51,7 @@ export async function setup(verifyTask?: (id: string) => Promise<boolean>, membe
   const app = Fastify();
   const notifier = new RunNotifier(db,client,logger);
   const enroll = new EnrollService(db,config,client,logger);
-  registerBridgeRoutes(app,{db,config,logger,inbox,enroll,notifier,verifyTask: verifyTask ?? (id => stream.verifyTask(id))});
+  registerBridgeRoutes(app,{db,config,logger,inbox,enroll,notifier,feishu:client,verifyTask: verifyTask ?? (id => stream.verifyTask(id))});
   await app.ready();
   let seq = 0;
   const clock = Date.now();

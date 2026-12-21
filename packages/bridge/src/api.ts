@@ -1,4 +1,7 @@
-import { RunAssignmentSchema } from '@staff-agent/shared';
+import { RunAssignmentSchema, openTaskImage, type TaskImageRequest } from '@staff-agent/shared';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { homeDir } from './paths.js';
 import type {
   EnrollPollResponse,
   PollResponse,
@@ -80,6 +83,20 @@ export class PlatformApi {
   async taskAction(taskId: string, body: TaskAction): Promise<Record<string, unknown>> {
     return this.request('POST', `/api/bridge/tasks/${encodeURIComponent(taskId)}/action`, body,
       body.action === 'wake' || body.action === 'waiting' ? { retry: false, timeoutMs: 5_000 } : { timeoutMs: 12_000 });
+  }
+
+  /** 图片走独立响应，不写入任务操作回执或步骤日志。 */
+  async taskImage(taskId: string, body: TaskImageRequest, signal: AbortSignal): Promise<Uint8Array> {
+    const privateKey = await readFile(join(homeDir(), 'task-image-key.pem'), 'utf8').catch(() => {
+      throw new PlatformError('本机未配对读图密钥，请改用文字补充', 403, 'IMAGE_NOT_PAIRED');
+    });
+    const data = await this.request<{ envelope: string }>('POST',
+      `/api/bridge/tasks/${encodeURIComponent(taskId)}/image`, body, { signal, timeoutMs: 25_000, retry: false });
+    try {
+      return await openTaskImage(taskId, body, data.envelope, privateKey);
+    } catch {
+      throw new PlatformError('图片校验失败，请核对设备配对或改用文字补充', 422, 'INVALID_IMAGE');
+    }
   }
 
   /** 上报步骤。 */

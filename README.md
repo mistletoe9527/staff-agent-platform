@@ -402,6 +402,7 @@ All configuration is via environment variables; no credentials live in the repo.
 | `FEISHU_WEB_REDIRECT_URI` | derived | Employee Feishu login callback; defaults to `${PUBLIC_BASE_URL}/api/auth/feishu/callback` |
 | `TASK_CHAT_IDS` | empty | Comma-separated Feishu chat IDs that use [group tasks](docs/group-tasks.md). Requires full group message and history access. |
 | `TASK_MEMBER_MENTION_CHAT_IDS` | empty | Comma-separated subset of `TASK_CHAT_IDS` where mentioning a single bound member can start a task without a bot mention. |
+| `TASK_IMAGE_CHAT_IDS` | empty | Subset of `TASK_CHAT_IDS` allowed to read task-linked images on demand. [Pair a device public key](docs/group-tasks.md) and use a vision-capable local runtime. |
 | `TASK_RETENTION_DAYS` | `7` | Days to cache group message text (1–365). The clarification window is always 500 messages. |
 | `AGENT_TIMEOUT_SEC` | `1800` | Per-task timeout |
 | `POLL_HOLD_MS` | `25000` | Long-poll hold time, must be below the reverse proxy idle timeout |

@@ -16,6 +16,7 @@ export function normalizeMessage(data: Received, bot: string | null): IncomingMe
   const createdAt = Number(message.create_time);
   if (!Number.isSafeInteger(createdAt) || createdAt <= 0) return null;
 
+  const { text, imageKeys } = extractContent(message.message_type, message.content);
   return {
     messageId: message.message_id,
     chatId: message.chat_id,
@@ -26,27 +27,38 @@ export function normalizeMessage(data: Received, bot: string | null): IncomingMe
     createdAt,
     updatedAt: Number(message.update_time) || createdAt,
     messageType: message.message_type,
-    text: extractText(message.message_type, message.content),
+    text,
+    ...(imageKeys.length && { imageKeys }),
     senderOpenId,
     mentionedBot: !!bot && mentions.includes(bot),
     mentionedOpenIds: mentions.filter(id => id !== bot),
   };
 }
 
-function extractText(type: string, content: string): string {
-  if (type !== 'text' && type !== 'post') return '';
+// 只识别飞书消息内的图片引用，不接受任意 URL、文件或卡片中的链接。
+export const validImageKey = (key: unknown): key is string =>
+  typeof key === 'string' && /^img_[A-Za-z0-9_-]{1,240}$/.test(key);
+
+function extractContent(type: string, content: string): { text: string; imageKeys: string[] } {
+  const empty = { text: '', imageKeys: [] as string[] };
+  if (type !== 'text' && type !== 'post' && type !== 'image') return empty;
   try {
     const body = JSON.parse(content);
-    if (type === 'text') return typeof body?.text === 'string' ? body.text.trim() : '';
-    // 只提取富文本中可见的文字，不下载附件，也不把整段富文本 JSON 交给模型。
-    const rows = body?.content;
-    if (!Array.isArray(rows)) return '';
+    if (type === 'text') return { ...empty, text: typeof body?.text === 'string' ? body.text.trim() : '' };
+    if (type === 'image') return validImageKey(body?.image_key) ? { text: '', imageKeys: [body.image_key] } : empty;
+    const post = body?.content ? body : body?.zh_cn ?? body?.en_us;
+    const rows = post?.content;
+    if (!Array.isArray(rows)) return empty;
+    const imageKeys: string[] = [];
     const text = rows.map(row => Array.isArray(row) ?
-      row.map(el => typeof el?.text === 'string' ? el.text : '').join('') : '');
-    if (typeof body.title === 'string') text.unshift(body.title);
-    return text.join('\n').trim();
+      row.map(el => {
+        if (el?.tag === 'img' && validImageKey(el.image_key)) imageKeys.push(el.image_key);
+        return typeof el?.text === 'string' ? el.text : '';
+      }).join('') : '');
+    if (typeof post.title === 'string' && post.title) text.unshift(post.title);
+    return { text: text.join('\n').trim(), imageKeys };
   } catch {
-    return '';
+    return empty;
   }
 }
 

@@ -31,6 +31,8 @@ const EnvSchema = z.object({
   TASK_CHAT_IDS: chatIds,
   /** 此列表本身不启用群历史。只有两份列表都包含的群，才允许单独 @ 已绑定成员。 */
   TASK_MEMBER_MENTION_CHAT_IDS: chatIds,
+  /** 仅在已启用任务且明确允许读图的群接收图片证据。 */
+  TASK_IMAGE_CHAT_IDS: chatIds,
   TASK_RETENTION_DAYS: z.coerce.number().int().min(1).max(365).default(7),
   /** 飞书应用凭证 */
   FEISHU_APP_ID: emptyAsUndefined(z.string().min(1)),
