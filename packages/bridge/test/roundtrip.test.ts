@@ -22,7 +22,7 @@ test('群内提问后释放运行，回复同一问题唤醒原会话，最终�
     rmSync(home, { recursive: true });
   });
   process.env.STAFF_AGENT_HOME = home;
-  process.env.STAFF_AGENT_TASK_CWD = home;
+  delete process.env.STAFF_AGENT_TASK_CWD;
   process.env.STAFF_AGENT_CODEX_BIN = fake;
   process.env.STAFF_AGENT_CODEX_ARGS = '';
   writeFileSync(fake, `#!/usr/bin/env node
@@ -30,6 +30,7 @@ const fs = require('node:fs');
 const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
 const env = process.env;
+assert.equal(fs.realpathSync(process.cwd()), fs.realpathSync(env.STAFF_AGENT_HOME));
 const send = event => console.log(JSON.stringify(event));
 const call = (...args) => {
   assert.ok(env.PATH.startsWith(env.SA_TASK_BIN + ':'));
@@ -60,7 +61,7 @@ send({type:'turn.completed'});
   const api = new PlatformApi(platformUrl, token);
   const config: BridgeConfig = {
     platformUrl, deviceToken: token, agentId: agent.id, agentName: 'test',
-    runtime: 'codex', cwd: home, workspaces: [], machineName: 'test', createdAt: '',
+    runtime: 'codex', cwd: join(home, 'private'), taskCwd: home, workspaces: [], machineName: 'test', createdAt: '',
   };
   const runner = new Runner(api, new ConfigHandle(config));
   const request = start('bob', '整理一段文字');
