@@ -3,7 +3,7 @@
 版本号同时作用于仓库根、`apps/*` 与 `packages/*`（一个仓库一套版本）；
 网关版本唯一来源是 `packages/bridge/src/version.ts`（读 `package.json`，不再手写常量）。
 
-## Unreleased
+## v1.1.0 — 2026-12-21
 
 **飞书群任务与本地网关**
 
