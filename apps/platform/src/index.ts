@@ -52,7 +52,8 @@ async function main(): Promise<void> {
   const notifier = new RunNotifier(db, feishu, logger);
 
   const groups = new Set(config.TASK_CHAT_IDS);
-  const taskRouter = new TaskRouter(db, inbox, new Set(config.TASK_MEMBER_MENTION_CHAT_IDS));
+  const taskRouter = new TaskRouter(db, inbox, new Set(config.TASK_MEMBER_MENTION_CHAT_IDS),
+    new Set(config.TASK_IMAGE_CHAT_IDS));
   const taskActions = new TaskActions(db, inbox);
   const outbox = new TaskOutbox(db, feishu, logger);
   const stream = new ChatStream({
@@ -119,7 +120,7 @@ async function main(): Promise<void> {
     uptimeSec: Math.round(process.uptime()),
   }));
 
-  registerBridgeRoutes(app, { db, config, inbox, enroll, notifier, logger, verifyTask: id => stream.verifyTask(id) });
+  registerBridgeRoutes(app, { db, config, inbox, enroll, notifier, logger, feishu, verifyTask: id => stream.verifyTask(id) });
   registerAdminRoutes(app, { db, config, feishu, logger });
   registerAuthRoutes(app, { db, config, oauth, logger });
   registerSkillRoutes(app, { db, config, logger });

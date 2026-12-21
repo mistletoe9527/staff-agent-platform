@@ -1,4 +1,4 @@
-import type { TaskAction, RunReportRequest } from '@staff-agent/shared';
+import type { TaskAction, TaskImageRequest, RunReportRequest } from '@staff-agent/shared';
 import type { Db } from '../db/client.js';
 import type { Device } from '../domain/devices.js';
 import { finishRun, type RunRow } from '../domain/runs.js';
@@ -25,7 +25,8 @@ export class TaskError extends Error {
 function view(m: StoredMessage | null) {
   if (!m) return undefined;
   const { messageId, seq, text, parentId, rootId, threadId, messageType, createdAt, senderOpenId } = m;
-  return { messageId, seq, text, parentId, rootId, threadId, messageType, createdAt, senderId: senderOpenId };
+  return { messageId, seq, text, parentId, rootId, threadId, messageType, createdAt, senderId: senderOpenId,
+    ...(m.imageCount && { imageCount: m.imageCount }) };
 }
 
 export class TaskActions {
@@ -66,13 +67,29 @@ export class TaskActions {
     return t;
   }
 
-  private checkLease(t: TaskRow, a: Leased): void {
+  private checkLease(t: TaskRow, a: Leased | TaskImageRequest): void {
     if (t.run_id !== a.runId || t.version !== a.version || t.status !== 'RUNNING' ||
       !this.db.prepare(`SELECT 1 FROM runs WHERE id=? AND task_id=? AND lease_id=? AND device_id=?
          AND status='running' AND lease_expires_at>=?`).get(a.runId,t.id,a.leaseId,t.device_id,nowIso())) {
       throw new TaskError('LEASE_LOST', '当前任务版本或租约已失效');
     }
     if (!isSynced(this.db,t.chat_id)) throw new TaskError('SYNC_PENDING', '群消息尚未同步，暂停处理', 503);
+  }
+
+  /** 检索到同群图片不代表能读取，只允许本任务的请求、关联图片、更正及仍有效的答复。 */
+  imageSource(device: Device, id: string, a: TaskImageRequest): StoredMessage {
+    const t = this.owned(device, id);
+    this.checkLease(t, a);
+    const m = getMessage(this.db, t.chat_id, a.messageId);
+    const ref = this.db.prepare(`SELECT kind FROM task_messages m WHERE task_id=? AND message_id=?
+      AND kind IN ('request','attachment','correction','answer') AND (kind<>'answer' OR EXISTS
+      (SELECT 1 FROM task_questions q WHERE q.task_id=m.task_id AND q.answer_id=m.message_id AND q.confirmation=0))`)
+      .get(t.id, a.messageId);
+    if (!ref || !m?.imageCount || !m.imageDigest || a.index > m.imageCount ||
+        m.seq > t.deadline_seq || (m.seq < t.start_seq && ref.kind !== 'attachment')) {
+      throw new TaskError('IMAGE_NOT_FOUND', '该图片不属于当前任务、已过期或图片序号有误', 404);
+    }
+    return m;
   }
 
   private context(t: TaskRow, a: Read): Reply {
@@ -93,13 +110,17 @@ export class TaskActions {
         return { id: q.id, text: q.text, confirmation: Boolean(q.confirmation), closed: Boolean(q.closed), answer };
       });
     // 更正前的答案不再作为本任务证据。授权只看当前问题下发起人的有效答复。
-    const messages = db.prepare(`SELECT m.message_id FROM task_messages m WHERE m.task_id=?
+    const messages = db.prepare(`SELECT m.message_id FROM task_messages m WHERE m.task_id=? AND m.kind<>'attachment'
       AND (m.kind!='answer' OR EXISTS (SELECT 1 FROM task_questions q
         WHERE q.task_id=m.task_id AND q.answer_id=m.message_id)) ORDER BY m.seq`)
       .all(t.id).map(row => view(lookup(String(row.message_id)))).filter(Boolean);
     const request = lookup(t.root_message_id);
-    const parent = request?.parentId ? lookup(request.parentId) : null;
-    return { ok: true, task, messages, questions, quoted: parent && parent.seq < t.start_seq ? view(parent) : undefined };
+    const attachment = db.prepare("SELECT message_id FROM task_messages WHERE task_id=? AND kind='attachment'").get(t.id);
+    const parent = attachment ? lookup(String(attachment.message_id)) : request?.parentId ? lookup(request.parentId) : null;
+    const quoted = parent && parent.seq < t.start_seq ? view(parent) : undefined;
+    // 仅引用了另一个任务的消息时，可以参考原文字，不暴露跨任务的取图入口。
+    if (quoted && !attachment) delete quoted.imageCount;
+    return { ok: true, task, messages, questions, quoted };
   }
 
   private wake(t: TaskRow, waitId: string): void {

@@ -9,7 +9,7 @@ const DAY = 86_400_000;
 
 // 每个部署仅绑定一个自建应用。seq 为 NULL 的消息已持久化，尚在排序或补拉中。
 // synced=0 等待同步，1 可用，-1 表示已确认的顺序存在冲突，需要人工核验。
-export const CHAT_STREAM_SQL = `
+export const CHAT_STREAM_V7_SQL = `
 CREATE TABLE chat_cursors (
   chat_id TEXT PRIMARY KEY, seq INTEGER NOT NULL DEFAULT 0,
   synced INTEGER NOT NULL DEFAULT 0, enabled_at INTEGER NOT NULL,
@@ -41,6 +41,31 @@ export interface StoredMessage extends IncomingMessage {
   createdAt: number;
   updatedAt: number;
   revoked: boolean;
+  imageCount?: number;
+  imageDigest?: string;
+}
+
+// NULL 表示从 v7 升级后尚未核对过的历史行，不将图片本身或可下载的 key 写入库。
+export const CHAT_IMAGE_SQL = `
+ALTER TABLE chat_messages ADD COLUMN image_count INTEGER;
+ALTER TABLE chat_messages ADD COLUMN image_digest TEXT;
+CREATE INDEX task_image_messages ON chat_messages(chat_id,seq) WHERE image_count>0 AND revoked=0;
+`;
+export const CHAT_STREAM_SQL = CHAT_STREAM_V7_SQL + CHAT_IMAGE_SQL;
+
+function imageDigest(message: IncomingMessage): string | null {
+  return message.imageKeys?.length ? sha256(JSON.stringify(message.imageKeys)) : null;
+}
+
+/** 飞书有时只更新消息元数据。忽略更新标志前，同时核对身份、正文、引用、指派和有序图片。 */
+export function sameMessage(original: StoredMessage, current: IncomingMessage): boolean {
+  return current.chatId === original.chatId && current.messageId === original.messageId &&
+    current.senderOpenId === original.senderOpenId && current.createdAt === original.createdAt &&
+    current.messageType === original.messageType && current.text === original.text &&
+    (current.parentId ?? null) === original.parentId && (current.rootId ?? null) === original.rootId &&
+    current.threadId === original.threadId && current.mentionedBot === original.mentionedBot &&
+    JSON.stringify(current.mentionedOpenIds) === JSON.stringify(original.mentionedOpenIds) &&
+    (original.imageDigest ?? null) === imageDigest(current);
 }
 
 interface Cursor {
@@ -73,6 +98,7 @@ function toMessage(row: Row): StoredMessage {
     parentId: row.parent_id as string | null, rootId: row.root_id as string | null,
     threadId: row.thread_id as string | null, senderOpenId: String(row.sender_id),
     messageType: String(row.message_type), text: String(row.text),
+    ...(row.image_count && { imageCount: Number(row.image_count), imageDigest: String(row.image_digest) }),
     mentionedOpenIds: JSON.parse(String(row.mentions)) as string[],
     mentionedBot: !!row.mentioned_bot, revoked: !!row.revoked,
   };
@@ -206,8 +232,20 @@ export class ChatStream {
     if (existing?.revoked) return false;
     // 历史补拉可能包含账户绑定消息。保留其计数，禁止落下绑定码或再次触发绑定。
     const binding = message.mentionedBot && /^\d{6}$/.test(message.text.replace(/@_user_\d+|@_all/g, '').trim());
+    const count = message.imageKeys?.length ?? 0;
+    const digest = imageDigest(message);
     if (existing) {
-      if (binding || message.edited || (updated > Number(existing.updated_at) && message.text !== existing.text)) {
+      const original = toMessage(existing);
+      if (existing.image_count === null && !existing.answer_digest && !message.edited && !binding &&
+          sameMessage({ ...original, imageDigest: digest ?? undefined }, message)) {
+        this.db.prepare('UPDATE chat_messages SET image_count=?,image_digest=? WHERE chat_id=? AND message_id=?')
+          .run(count, digest, chatId, messageId);
+        return false;
+      }
+      const edited = message.edited && (!existing.live || !sameMessage(original, message) ||
+        this.isConfirmation(chatId, messageId));
+      const changedImages = existing.image_count !== null && digest !== existing.image_digest;
+      if (binding || edited || changedImages || (updated > Number(existing.updated_at) && message.text !== existing.text)) {
         // 编辑不重发指令，也不将事后修改的正文写回已冻结的证据。
         this.invalidate(chatId, messageId, false);
         return true;
@@ -218,11 +256,18 @@ export class ChatStream {
       this.db.prepare('SELECT 1 FROM chat_recalls WHERE chat_id=? AND message_id=?').get(chatId, messageId);
     this.db.prepare(`INSERT INTO chat_messages
       (chat_id,message_id,created_at,updated_at,parent_id,root_id,thread_id,sender_id,message_type,
-       text,mentions,mentioned_bot,revoked,live) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+       text,mentions,mentioned_bot,revoked,live,image_count,image_digest) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
       .run(chatId, messageId, at, updated, message.parentId ?? null, message.rootId ?? null, message.threadId,
         message.senderOpenId, message.messageType, hidden ? '' : message.text,
-        hidden ? '[]' : JSON.stringify(message.mentionedOpenIds), Number(message.mentionedBot), hidden ? 1 : 0, live ? 1 : 0);
+        hidden ? '[]' : JSON.stringify(message.mentionedOpenIds), Number(message.mentionedBot), hidden ? 1 : 0, live ? 1 : 0,
+        hidden ? 0 : count, hidden ? null : digest);
     return true;
+  }
+
+  private isConfirmation(chatId: string, messageId: string): boolean {
+    if (!this.db.prepare("SELECT 1 FROM sqlite_schema WHERE name='task_questions'").get()) return false;
+    return !!this.db.prepare(`SELECT 1 FROM task_questions q JOIN tasks t ON q.task_id=t.id
+      WHERE q.confirmation=1 AND q.answer_id=? AND t.chat_id=?`).get(messageId, chatId);
   }
 
   recall(chatId: string, messageId: string): void {
@@ -234,7 +279,7 @@ export class ChatStream {
       // revoked 表示隐藏正文。只有真实撤回才留撤回记录，先编辑再撤回也应取消根任务。
       const firstRecall = recalled && this.db.prepare('INSERT OR IGNORE INTO chat_recalls VALUES(?,?,?)')
         .run(chatId, messageId, Date.now()).changes === 1;
-      const row = this.db.prepare(`UPDATE chat_messages SET revoked=1,text='',mentions='[]'
+      const row = this.db.prepare(`UPDATE chat_messages SET revoked=1,text='',mentions='[]',image_count=0,image_digest=NULL
         WHERE chat_id=? AND message_id=? AND (revoked=0 OR ?=1) RETURNING *`).get(chatId, messageId, Number(firstRecall));
       if (row?.seq) this.opts.onInvalidate?.({ ...toMessage(row), revoked: recalled });
     });
@@ -270,9 +315,10 @@ export class ChatStream {
       return false;
     }
     const changed = stored.answer_digest
-      ? sha256(JSON.stringify([id, current.text])) !== stored.answer_digest
-      : current.text !== original.text;
-    if (current.edited || changed || current.messageType !== original.messageType) {
+      ? answerDigest(id, current.text, imageDigest(current)) !== stored.answer_digest
+      : !sameMessage(original, current);
+    if ((current.edited && (stored.answer_digest || this.isConfirmation(chatId, id))) ||
+        changed || current.messageType !== original.messageType) {
       this.invalidate(chatId, id, false);
       return false;
     }
@@ -419,19 +465,24 @@ export class ChatStream {
       if (this.db.prepare("SELECT 1 FROM sqlite_schema WHERE name='task_questions'").get()) {
         const active = `SELECT t.chat_id, q.answer_id FROM task_questions q JOIN tasks t ON t.id=q.task_id
           WHERE q.answer_id IS NOT NULL AND t.status IN ('QUEUED','RUNNING','WAITING_USER','WAITING_EXTERNAL')`;
-        const answers = this.db.prepare(`SELECT chat_id,message_id,text FROM chat_messages WHERE created_at<?
+        const answers = this.db.prepare(`SELECT chat_id,message_id,text,image_digest FROM chat_messages WHERE created_at<?
           AND revoked=0 AND answer_digest IS NULL AND (chat_id,message_id) IN (${active})`).all(cutoff);
-        const clear = this.db.prepare(`UPDATE chat_messages SET answer_digest=?, text='',mentions='[]'
+        const clear = this.db.prepare(`UPDATE chat_messages SET answer_digest=?, text='',mentions='[]',image_count=0,image_digest=NULL
           WHERE chat_id=? AND message_id=?`);
-        for (const m of answers) clear.run(sha256(JSON.stringify([m.message_id, m.text])), String(m.chat_id), String(m.message_id));
+        for (const m of answers) clear.run(answerDigest(String(m.message_id), String(m.text), m.image_digest as string | null),
+          String(m.chat_id), String(m.message_id));
         this.db.prepare(`DELETE FROM chat_messages WHERE created_at<? AND seq IS NOT NULL
           AND (answer_digest IS NULL OR (chat_id,message_id) NOT IN (${active}))`).run(cutoff);
       } else {
         this.db.prepare('DELETE FROM chat_messages WHERE created_at<? AND seq IS NOT NULL').run(cutoff);
       }
-      this.db.prepare(`UPDATE chat_messages SET text='',mentions='[]',revoked=1
+      this.db.prepare(`UPDATE chat_messages SET text='',mentions='[]',revoked=1,image_count=0,image_digest=NULL
         WHERE created_at<? AND seq IS NULL AND revoked=0`).run(cutoff);
       this.db.prepare('DELETE FROM chat_recalls WHERE observed_at<?').run(cutoff);
     });
   }
+}
+
+function answerDigest(id: string, text: string, image: string | null): string {
+  return sha256(JSON.stringify(image ? [id, text, image] : [id, text]));
 }

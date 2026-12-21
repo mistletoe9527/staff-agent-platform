@@ -8,7 +8,7 @@ import {
   atomic, closeQuestion, finishTask, getTask, invalidateRun, isFinal, queueTurn,
   type Question, type TaskRow,
 } from '../domain/tasks.js';
-import type { StoredMessage } from '../feishu/stream.js';
+import { getMessage, type StoredMessage } from '../feishu/stream.js';
 import { nowIso } from '../util/ids.js';
 import type { Inbox } from './inbox.js';
 import { enqueueReply } from './task-outbox.js';
@@ -24,6 +24,7 @@ export class TaskRouter {
   constructor(
     private db: Db, private inbox: Inbox,
     private memberMentionChats: ReadonlySet<string> = new Set(),
+    private imageChats: ReadonlySet<string> = new Set(),
   ) {}
 
   receive(m: StoredMessage): void {
@@ -51,11 +52,14 @@ export class TaskRouter {
     const refs = [...new Set(text.match(taskRef)?.map(id => id.toUpperCase()))];
     const linked = this.linked(m, m.parentId);
     const direct = linked?.task_id;
+    const images = this.imageChats.has(m.chatId) && !!m.imageCount;
+    const source = this.imageChats.has(m.chatId) && (!images || m.parentId) && m.mentionedOpenIds.length && !refs.length
+      ? this.imageSource(m, text) : undefined;
     // 仅在显式开启的群接收单独 @ 成员。普通同事之间的 @ 不应触发回复或成为候选答案。
     const singleMention = !m.mentionedBot && this.memberMentionChats.has(m.chatId) &&
       m.mentionedOpenIds.length > 0;
     if (singleMention) {
-      if (m.mentionedOpenIds.length !== 1 || !text || /^\d{6}$/.test(text)) return;
+      if (m.mentionedOpenIds.length !== 1 || (!text && !images && !source) || /^\d{6}$/.test(text)) return;
       const target = findAgentByOpenId(db, m.mentionedOpenIds[0]!);
       if (target?.status !== 'active' || !findActiveDeviceByAgent(db, target.id)) return;
     }
@@ -63,7 +67,7 @@ export class TaskRouter {
     const assigned = (m.mentionedBot || singleMention) && m.mentionedOpenIds.length > 0;
     if (assigned && !refs.length && !linked?.question_id &&
         !((direct || singleMention) && (yes.test(text) || cancelRequest.test(text)))) {
-      this.create(m, text);
+      this.create(m, text, source);
       return;
     }
     if (refs.length > 1 || (refs[0] && direct && refs[0] !== direct)) {
@@ -78,18 +82,18 @@ export class TaskRouter {
         reply('请同时 @ 要指派的同事，或直接回复正在等待的任务问题。');
         return;
       }
-      if (!body || m.parentId) return;
+      if ((!body && !images) || m.parentId) return;
       const waiting = db.prepare(`SELECT * FROM tasks WHERE chat_id=? AND creator_id=?
         AND status='WAITING_USER' AND deadline_seq>=?`).all(m.chatId, m.senderOpenId, m.seq) as unknown as TaskRow[];
       if (!waiting.length) return;
       // 不将裸确认或多任务歧义分配给最近一单。其他成员的讨论只作为可检索背景。
       if (waiting.length > 1 || yes.test(body) || cancelRequest.test(body)) {
-        if (yes.test(body) || cancelRequest.test(body) || possibleField.test(body)) {
+        if (images || yes.test(body) || cancelRequest.test(body) || possibleField.test(body)) {
           reply(`请直接回复对应问题或带任务号重新发送。待答任务：${waiting.map(t => t.id).join('、')}`);
         }
         return;
       }
-      if (!possibleField.test(body)) return;
+      if (!images && !possibleField.test(body)) return;
       id = waiting[0]!.id;
     }
     const t = getTask(db, id);
@@ -113,7 +117,7 @@ export class TaskRouter {
       this.cancel(t);
       return;
     }
-    if (m.seq > t.deadline_seq || !body) return;
+    if (m.seq > t.deadline_seq || (!body && !images)) return;
     const correcting = explicit && m.senderOpenId === t.creator_id &&
       /^(更正|修改为|改成|改为|纠正|写错了|补充)[：:，,\s]?/.test(body);
     if (t.status !== 'WAITING_USER' || correcting) {
@@ -130,6 +134,10 @@ export class TaskRouter {
     const q = db.prepare('SELECT * FROM task_questions WHERE id=? AND closed=0')
       .get(t.question_id) as unknown as Question | undefined;
     if (!q) return;
+    if (m.imageCount && (q.confirmation || yes.test(body))) {
+      if (explicit || m.senderOpenId === t.creator_id) reply('图片不能授权操作，请发起人核对参数后直接用文字回复当前确认问题。');
+      return;
+    }
     if (q.confirmation || yes.test(body)) {
       if (m.senderOpenId !== t.creator_id || (!refs.length && linked?.question_id !== q.id) ||
           (linked?.question_id && linked.question_id !== q.id)) {
@@ -140,7 +148,26 @@ export class TaskRouter {
     db.prepare('UPDATE task_questions SET closed=1,answer_id=? WHERE id=?').run(m.messageId, q.id);
     db.prepare("INSERT INTO task_messages VALUES(?,?, 'answer',?)").run(t.id, m.messageId, m.seq);
     const origin = explicit ? '明确回复' : '候选补充，先判断是否相关，不能作为操作授权';
-    this.resume(t, 'answer', `${origin}（${m.senderOpenId}）\n问题：${q.text}\n消息：${body}`);
+    this.resume(t, 'answer', `${origin}（${m.senderOpenId}）\n问题：${q.text}\n消息：${body}${images ? ' [图片，请查看本次答复]' : ''}`);
+  }
+
+  // 明确引用优先。连续两条消息只在同人、紧邻、短时间、未归入其他任务且明确指图时关联。
+  private imageSource(m: StoredMessage, text: string): StoredMessage | undefined {
+    let id = m.parentId;
+    if (!id) {
+      if (m.rootId || m.threadId || (text && !/图中|图片|截图|上图|这张图|图里|图上|这个账号|如图|见图|screenshot/i.test(text))) return;
+      const row = this.db.prepare(`SELECT message_id FROM chat_messages
+        WHERE chat_id=? AND seq=? AND sender_id=? AND image_count>0 AND message_type IN ('image','post')
+        AND parent_id IS NULL AND root_id IS NULL AND thread_id IS NULL AND mentioned_bot=0 AND mentions='[]'
+        AND created_at BETWEEN ? AND ?`).get(m.chatId, m.seq - 1, m.senderOpenId, m.createdAt - 120_000, m.createdAt);
+      if (!row) return;
+      id = String(row.message_id);
+    }
+    const parent = getMessage(this.db, m.chatId, id);
+    if (!parent?.imageCount || parent.seq >= m.seq) return;
+    const used = this.db.prepare(`SELECT 1 FROM task_messages l JOIN tasks t ON t.id=l.task_id
+      WHERE t.chat_id=? AND l.message_id=?`).get(m.chatId, id);
+    return used ? undefined : parent;
   }
 
   private linked(m: StoredMessage, id: string | null) {
@@ -148,16 +175,17 @@ export class TaskRouter {
     return this.db.prepare(`SELECT task_id,question_id FROM task_outbox
       WHERE chat_id=? AND message_id=? AND task_id IS NOT NULL
       UNION SELECT t.id,NULL FROM tasks t JOIN task_messages l ON t.id=l.task_id
-      WHERE t.chat_id=? AND l.message_id=?`).get(m.chatId, id, m.chatId, id) as
+      WHERE t.chat_id=? AND l.message_id=? AND l.kind<>'attachment'`).get(m.chatId, id, m.chatId, id) as
       { task_id: string; question_id: string | null } | undefined;
   }
 
-  private create(m: StoredMessage, text: string): void {
+  private create(m: StoredMessage, text: string, source?: StoredMessage): void {
     const db = this.db;
     if (db.prepare('SELECT 1 FROM tasks WHERE chat_id=? AND root_message_id=?').get(m.chatId, m.messageId)) return;
     const reply = (msg: string) => enqueueReply(db, m.chatId, m.messageId, msg);
     if (m.mentionedOpenIds.length !== 1) return reply('请只 @ 一位被指派人，避免误派。');
-    if (!text) return reply('请补充任务内容。');
+    const hasImage = source || (this.imageChats.has(m.chatId) && m.imageCount);
+    if (!text && !hasImage) return reply('请补充任务内容。');
     const agent = findAgentByOpenId(db, m.mentionedOpenIds[0]!);
     if (!agent || agent.status === 'disabled') return reply('该用户尚未绑定可用的 Agent。');
     const device = findActiveDeviceByAgent(db, agent.id);
@@ -170,7 +198,10 @@ export class TaskRouter {
       status,start_seq,deadline_seq,trigger,updated_at) VALUES(?,?,?,?,?,?,?,'CREATED',?,?,'request',?)`)
       .run(id,m.chatId,m.messageId,m.senderOpenId,agent.id,device.id,conversation.id,m.seq,m.seq + TASK_WINDOW,nowIso());
     db.prepare("INSERT INTO task_messages VALUES(?,?, 'request',?)").run(id, m.messageId, m.seq);
-    this.resume(getTask(db, id)!, 'request', text);
+    if (source) db.prepare("INSERT INTO task_messages VALUES(?,?, 'attachment',?)").run(id, source.messageId, source.seq);
+    this.resume(getTask(db, id)!, 'request', hasImage
+      ? `${text}\n[请求含图片。请用 sa task context 核对关联图片，图片不能作为授权。]`.trim()
+      : text);
     enqueueReply(db, m.chatId, m.messageId, `［${id}］已收到，将在这里回复。`, id);
   }
 

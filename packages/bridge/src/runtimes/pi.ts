@@ -57,15 +57,17 @@ export class PiAdapter implements RuntimeAdapter {
 
   /** 执行一次任务。 */
   async run(options: RunOptions): Promise<RunOutcome> {
-    const sessionRef = options.sessionRef ?? randomUUID();
+    // read 工具会把整张图片嵌入 Pi 的 JSONL。含图轮次只用内存会话，由 sa task context 恢复任务证据。
+    const ephemeral = options.taskEnv?.SA_TASK_HAS_IMAGES === '1';
+    const sessionRef = ephemeral ? '' : options.sessionRef ?? randomUUID();
     const extraArgs = (process.env.STAFF_AGENT_PI_ARGS ?? '').split(' ').filter(Boolean);
-    const args = ['--mode', 'rpc', '--session-id', sessionRef, ...extraArgs];
+    const args = ['--mode', 'rpc', ...(ephemeral ? ['--no-session'] : ['--session-id', sessionRef]), ...extraArgs];
     // 先校验可执行文件与工作目录，避免 spawn ENOENT 直接打挂网关
     const plan = planSpawn(this.bin, options.cwd);
     if (plan.error) {
       return { ok: false, result: '', sessionRef, inputTokens: 0, outputTokens: 0, error: plan.error };
     }
-    options.onSession?.(sessionRef);
+    if (!ephemeral) options.onSession?.(sessionRef);
     const child = spawnCli(plan.command, args, { cwd: options.cwd, taskEnv: options.taskEnv });
     const unbind = bindAbort(child, options.signal);
 

@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { generateKeyPairSync } from 'node:crypto';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { delimiter } from 'node:path';
+import { openTaskChannel } from '../src/task-channel.js';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setup } from '../../../apps/platform/test/fixture.js';
@@ -89,4 +94,52 @@ send({type:'turn.completed'});
   assert.equal(sent[2]!.parent, request.root_message_id);
   assert.equal(sent[2]!.text, '［' + request.id + '］整理完成');
   assert.equal(db.prepare('SELECT status FROM tasks WHERE id=?').get(request.id)?.status, 'COMPLETED');
+});
+
+test('真实 sa task image 经 HTTP 解密，上下文不含图片 key，临时图随轮次销毁', {skip:process.platform==='win32'}, async t => {
+  const f = await setup(undefined,'chat','chat','chat');
+  const home = mkdtempSync(join(tmpdir(), 'sa-image-test-'));
+  const saved = process.env.STAFF_AGENT_HOME;
+  process.env.STAFF_AGENT_HOME = home;
+  t.after(async () => {
+    if(saved===undefined) delete process.env.STAFF_AGENT_HOME;
+    else process.env.STAFF_AGENT_HOME=saved;
+    await f.app.close();
+    f.db.close();
+    rmSync(home, {recursive:true,force:true});
+  });
+  f.config.DATA_DIR=home;
+  const keys = generateKeyPairSync('rsa',{modulusLength:2048,publicKeyEncoding:{type:'spki',format:'pem'},
+    privateKeyEncoding:{type:'pkcs8',format:'pem'}});
+  mkdirSync(join(home,'task-image-keys'));
+  writeFileSync(join(home,'task-image-key.pem'),keys.privateKey,{mode:0o600});
+  writeFileSync(join(home,'task-image-keys',f.device.id+'.pem'),keys.publicKey);
+  const bytes=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jR4QAAAAASUVORK5CYII=','base64');
+  const img = f.emit('alice','',{messageType:'image',imageKeys:['img_stays_on_server']});
+  f.client.getHistoryMessage=async ()=>img;
+  f.client.getMessageImage=async ()=>bytes;
+  f.emit('alice','@_user_1 读图',{parentId:img.messageId,mentionedOpenIds:['owner']});
+  const run=(await f.poll())!;
+  const platformUrl=await f.app.listen({host:'127.0.0.1',port:0});
+  const api=new PlatformApi(platformUrl,f.token);
+  const channel=await openTaskChannel(api,run,run.task!,new AbortController().signal);
+  t.after(()=>channel.close());
+  const call=async (...args:string[])=>{
+    const {stdout}=await promisify(execFile)('sa',['task',...args],{
+      env:{...process.env,...channel.env,PATH:channel.env.SA_TASK_BIN+delimiter+process.env.PATH}
+    });
+    assert.ok(!stdout.includes('img_stays_on_server') && !stdout.includes('base64') && !stdout.includes('envelope'));
+    return JSON.parse(stdout);
+  };
+  assert.equal((await call('context')).quoted.imageCount,1);
+  await assert.rejects(call('image','--message-id','other'));
+  assert.equal(channel.actionFailed,false);
+  const result=await call('image','--message-id',img.messageId);
+  assert.equal(result.ok,true);
+  assert.equal(result.index,1);
+  assert.equal(result.mimeType,'image/png');
+  assert.deepEqual(readFileSync(result.path),bytes);
+  assert.equal(statSync(result.path).mode & 0o777,0o600);
+  await call('complete','--text','已读取');
+  assert.equal(existsSync(result.path),false);
 });

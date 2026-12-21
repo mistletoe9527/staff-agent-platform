@@ -1,7 +1,10 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import type { RunAssignment } from '@staff-agent/shared';
 import {
   TaskActionSchema,
+  TaskImageRequestSchema, sealTaskImage,
   AckRequestSchema,
   EnrollPollRequestSchema,
   PollRequestSchema,
@@ -17,6 +20,9 @@ import { createEnrollCode } from '../domain/enroll.js';
 import { ackRun, finishRun, type Run, type RunRow } from '../domain/runs.js';
 import { assignment, getTask } from '../domain/tasks.js';
 import { TaskActions, TaskError } from '../services/task-actions.js';
+import type { FeishuPort } from '../feishu/client.js';
+import { sameMessage } from '../feishu/stream.js';
+import { InvalidImageError } from '../feishu/images.js';
 import { updateConversationSession } from '../domain/conversations.js';
 import type { EnrollService } from '../services/enroll-service.js';
 import type { Inbox } from '../services/inbox.js';
@@ -33,6 +39,7 @@ export interface BridgeRouteDeps {
   enroll: EnrollService;
   notifier: RunNotifier;
   verifyTask: (taskId: string) => Promise<boolean>;
+  feishu?: FeishuPort;
   logger: Logger;
 }
 
@@ -60,10 +67,16 @@ function authenticate(request: FastifyRequest, db: Db): Device | null {
  * （网关读本地配置决定 cwd），这里只把任务原样下发。
  */
 function toAssignment(run: Run, config: Config, db: Db): RunAssignment {
+  const task = run.taskId ? assignment(getTask(db, run.taskId)!) : undefined;
+  if (task && config.TASK_IMAGE_CHAT_IDS.includes(task.chatId) && db.prepare(`SELECT 1
+      FROM task_messages l JOIN chat_messages c ON l.message_id=c.message_id
+      WHERE l.task_id=? AND c.chat_id=? AND c.image_count>0 AND c.revoked=0`).get(task.id,task.chatId)) {
+    task.hasImages = true;
+  }
   return {
     runId: run.id,
     leaseMs: config.RUN_LEASE_MS,
-    task: run.taskId ? assignment(getTask(db, run.taskId)!) : undefined,
+    task,
     leaseId: run.leaseId as string,
     agentId: run.agentId,
     conversationId: run.conversationId,
@@ -87,6 +100,64 @@ export function registerBridgeRoutes(app: FastifyInstance, deps: BridgeRouteDeps
     if (!(error instanceof TaskError)) throw error;
     return reply.code(error.httpStatus).send({ ok: false, code: error.code, error: error.message });
   }
+
+  const downloads = new Set<string>();
+  app.post('/api/bridge/tasks/:taskId/image', async (request, reply) => {
+    reply.header('cache-control', 'no-store');
+    const { taskId } = request.params as { taskId: string };
+    const parsed = TaskImageRequestSchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ ok:false, code:'INVALID_IMAGE', error:'图片参数格式错误' });
+    const input = parsed.data;
+    const check = () => {
+      const device = authenticate(request, db);
+      if (!device?.agentId || findActiveDeviceByAgent(db, device.agentId)?.id !== device.id) {
+        throw new TaskError('UNAUTHORIZED', '设备未绑定或已失效', 401);
+      }
+      const message = tasks.imageSource(device, taskId, input);
+      if (!config.TASK_CHAT_IDS.includes(message.chatId) || !config.TASK_IMAGE_CHAT_IDS.includes(message.chatId)) {
+        throw new TaskError('IMAGE_DISABLED', '当前群未启用图片读取，请用文字补充', 403);
+      }
+      if (message.createdAt < Date.now() - config.TASK_RETENTION_DAYS * 86_400_000) {
+        throw new TaskError('IMAGE_EXPIRED', '图片已过保留期，请重新发图', 410);
+      }
+      return { message, device };
+    };
+    let active = false;
+    try {
+      const { message, device } = check();
+      const f = deps.feishu;
+      if (!f?.getHistoryMessage || !f.getMessageImage || !/^[a-zA-Z0-9_-]+$/.test(device.id)) {
+        throw new TaskError('IMAGE_UNAVAILABLE', '图片服务未配置，请用文字补充', 503);
+      }
+      if (downloads.has(taskId) || downloads.size >= 8) throw new TaskError('IMAGE_BUSY', '请逐张读取图片', 429);
+      downloads.add(taskId);
+      active = true;
+      const publicKey = await readFile(join(config.DATA_DIR, 'task-image-keys', device.id + '.pem'), 'utf8')
+        .catch(() => { throw new TaskError('IMAGE_NOT_PAIRED', '当前设备未配对读图公钥，请用文字补充', 403); });
+      const live = await f.getHistoryMessage(message.chatId, input.messageId);
+      const key = live?.imageKeys?.[input.index - 1];
+      if (!live || live.revoked || !key || !sameMessage(message, live)) {
+        throw new TaskError('IMAGE_CHANGED', '图片已撤回或内容发生变化，请重新提供', 410);
+      }
+      check();
+      const bytes = await f.getMessageImage(input.messageId, key);
+      const envelope = await sealTaskImage(taskId, input, bytes, publicKey);
+      // 下载期间可能换机、改图、撤回、切换轮次、过期或结束任务。禁止沿用旧授权。
+      const fresh = check();
+      if (fresh.device.id !== device.id || fresh.message.imageDigest !== message.imageDigest) {
+        throw new TaskError('IMAGE_CHANGED', '图片状态已变更', 409);
+      }
+      return { ok:true, envelope };
+    } catch (error) {
+      if (error instanceof TaskError) return taskError(error, reply);
+      if (error instanceof InvalidImageError) {
+        return reply.code(422).send({ ok:false, code:'INVALID_IMAGE', error:'请提供 8 MiB 内的 PNG、JPEG、GIF 或 WebP 图片' });
+      }
+      return reply.code(502).send({ ok:false, code:'IMAGE_UNAVAILABLE', error:'无法读取飞书原图，请检查资源权限或用文字补充' });
+    } finally {
+      if (active) downloads.delete(taskId);
+    }
+  });
 
   app.post('/api/bridge/tasks/:taskId/action', async (request, reply) => {
     const device = authenticate(request, db);
