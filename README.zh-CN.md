@@ -349,6 +349,8 @@ sa stop
 | `FEISHU_OPEN_BASE` | `https://open.feishu.cn` | Lark 国际版改成 `open.larksuite.com` |
 | `FEISHU_OAUTH_REDIRECT_URI` | 空 | 扫码一步绑定所需回调 |
 | `FEISHU_WEB_REDIRECT_URI` | 派生 | 员工飞书登录回调；不配则用 `${PUBLIC_BASE_URL}/api/auth/feishu/callback` |
+| `TASK_CHAT_IDS` | 空 | 启用[群任务](docs/group-tasks.md)的飞书群 ID，多个用英文逗号分隔。需具备全群消息及历史读取权限 |
+| `TASK_RETENTION_DAYS` | `7` | 群消息正文的缓存天数，范围 1 至 365 天。澄清窗口固定为 500 条消息 |
 | `AGENT_TIMEOUT_SEC` | `1800` | 单次任务超时 |
 | `POLL_HOLD_MS` | `25000` | 长轮询挂起时长，需小于反向代理空闲超时 |
 | `RUN_LEASE_MS` | `120000` | 任务租约，超时回收重投 |
