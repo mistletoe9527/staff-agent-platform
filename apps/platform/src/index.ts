@@ -6,6 +6,7 @@ import fastifyStatic from '@fastify/static';
 import { loadConfig } from './config.js';
 import { openDatabase } from './db/client.js';
 import { ensureSchema } from './db/migrations.js';
+import { atomic } from './domain/tasks.js';
 import { reapExpiredLeases } from './domain/runs.js';
 import { purgeExpiredSteps } from './domain/steps.js';
 import { purgeEnrollCodes } from './domain/enroll.js';
@@ -16,6 +17,10 @@ import { registerAuthRoutes } from './http/routes-auth.js';
 import { registerBindRoutes } from './http/routes-bind.js';
 import { registerBridgeRoutes } from './http/routes-bridge.js';
 import { registerSkillRoutes } from './http/routes-skills.js';
+import { ChatStream } from './feishu/stream.js';
+import { TaskRouter } from './services/task-router.js';
+import { TaskOutbox } from './services/task-outbox.js';
+import { TaskActions } from './services/task-actions.js';
 import { DispatchService } from './services/dispatch-service.js';
 import { EnrollService } from './services/enroll-service.js';
 import { Inbox } from './services/inbox.js';
@@ -46,11 +51,31 @@ async function main(): Promise<void> {
   const dispatch = new DispatchService(db, config, feishu, inbox, logger);
   const notifier = new RunNotifier(db, feishu, logger);
 
+  const groups = new Set(config.TASK_CHAT_IDS);
+  const taskRouter = new TaskRouter(db, inbox);
+  const taskActions = new TaskActions(db, inbox);
+  const outbox = new TaskOutbox(db, feishu, logger);
+  const stream = new ChatStream({
+    db, client:feishu, logger, chatIds:config.TASK_CHAT_IDS, retentionDays:config.TASK_RETENTION_DAYS,
+    onMessage: message => taskRouter.receive(message),
+    onInvalidate: message => taskRouter.invalidate(message),
+  });
+  const notifyTimer = setInterval(() => {
+    if (!config.feishuReady) return;
+    void outbox.drain().catch(() => logger.error({}, '群任务通知队列暂不可用'));
+  }, 500);
+  notifyTimer.unref();
+
   // 绑定码优先：纯 6 位数字走绑定流程，其余走任务派发
   feishu.onMessage((message) => {
     if (!message.senderOpenId) return;
     void (async () => {
       try {
+        if (message.chatType === 'group' && groups.has(message.chatId)) {
+          stream.accept(message);
+          await enroll.handleCodeMessage(message);
+          return;
+        }
         const handled = await enroll.handleCodeMessage(message);
         if (!handled) await dispatch.handleSafely(message);
       } catch (error) {
@@ -94,7 +119,7 @@ async function main(): Promise<void> {
     uptimeSec: Math.round(process.uptime()),
   }));
 
-  registerBridgeRoutes(app, { db, config, inbox, enroll, notifier, logger });
+  registerBridgeRoutes(app, { db, config, inbox, enroll, notifier, logger, verifyTask: id => stream.verifyTask(id) });
   registerAdminRoutes(app, { db, config, feishu, logger });
   registerAuthRoutes(app, { db, config, oauth, logger });
   registerSkillRoutes(app, { db, config, logger });
@@ -117,11 +142,18 @@ async function main(): Promise<void> {
   // 租约回收：网关掉线时任务不会永久卡在 running
   const reapTimer = setInterval(() => {
     try {
-      const result = reapExpiredLeases(db, { maxAttempts: config.RUN_MAX_ATTEMPTS });
+      const result = atomic(db, () => {
+        const expired = reapExpiredLeases(db, { maxAttempts: config.RUN_MAX_ATTEMPTS });
+        for (const run of expired.failed) {
+          if (run.taskId) taskActions.lostLease({ id: run.id, task_id: run.taskId });
+        }
+        return expired;
+      });
       for (const run of result.requeued) {
         inbox.notify(run.agentId);
       }
       for (const run of result.failed) {
+        if (run.taskId) continue;
         notifier.notifyFinished(run.id).catch((error: unknown) => {
           logger.error({ err: errorText(error), runId: run.id }, '租约过期通知失败');
         });
@@ -142,6 +174,7 @@ async function main(): Promise<void> {
   const purgeTimer = setInterval(() => {
     try {
       const cutoff = new Date(Date.now() - config.TRACE_RETENTION_DAYS * 24 * 60 * 60 * 1000).toISOString();
+      stream.purge();
       const steps = purgeExpiredSteps(db, cutoff);
       const codes = purgeEnrollCodes(db);
       if (steps + codes > 0) logger.info({ steps, codes }, '过期数据已清理');
@@ -160,6 +193,7 @@ async function main(): Promise<void> {
   if (config.feishuReady) {
     try {
       await feishu.getBotOpenId();
+      stream.start();
       await feishu.start();
     } catch (error) {
       logger.error({ err: errorText(error) }, '飞书长连接启动失败，平台继续以离线模式运行');
@@ -170,6 +204,8 @@ async function main(): Promise<void> {
     logger.info({ signal }, '开始关闭');
     clearInterval(reapTimer);
     clearInterval(purgeTimer);
+    clearInterval(notifyTimer);
+    stream.stop();
     feishu.stop();
     await app.close();
     process.exit(0);

@@ -1,4 +1,6 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import * as Lark from '@larksuiteoapi/node-sdk';
+import { fromHistory, listHistory, normalizeMessage } from './messages.js';
 import type { Config } from '../config.js';
 import type { Logger } from '../util/logger.js';
 
@@ -11,6 +13,12 @@ export interface IncomingMessage {
   chatId: string;
   chatType: string;
   threadId: string | null;
+  parentId?: string | null;
+  rootId?: string | null;
+  createdAt?: number;
+  updatedAt?: number;
+  revoked?: boolean;
+  edited?: boolean;
   messageType: string;
   text: string;
   senderOpenId: string;
@@ -88,25 +96,34 @@ function describeFeishuError(
 /** 飞书能力端口：平台其余部分只依赖这个接口，便于关闭飞书时降级。 */
 export interface FeishuPort {
   onMessage(handler: (message: IncomingMessage) => void): void;
+  onRecall?(handler: (chatId: string, messageId: string) => void): void;
+  onConnectionChange?(handler: (connected: boolean) => void): void;
+  history?(chatId: string, since: number, until: number, threads: string[]): AsyncIterable<IncomingMessage>;
+  /** 只有明确撤回或删除时返回 null。网络和鉴权错误由调用方按暂不可核验处理。 */
+  getHistoryMessage?(chatId: string, messageId: string): Promise<IncomingMessage | null>;
   start(): Promise<void>;
   stop(): void;
   connectionState(): string;
   getBotOpenId(): Promise<string | null>;
   sendText(chatId: string, text: string): Promise<void>;
   replyText(messageId: string, text: string): Promise<void>;
+  replyTracked(messageId: string, text: string, uuid: string): Promise<string>;
+  sendTracked?(chatId: string, text: string, uuid: string): Promise<string>;
   /** 查飞书用户的姓名与头像；缺权限时 profile 为 null 且带上 error，由调用方降级 */
   getProfile(openId: string): Promise<ProfileLookup>;
 }
 
-/**
- * 飞书客户端封装。
- * 只暴露平台需要的四个能力：收消息、发消息、回消息、查人名。
- * 所有凭证来自环境变量，代码不落任何 app_secret。
- */
+/** 只有确认原消息被撤回或删除时，才允许调用方改发脱敏群摘要。 */
+export class ReplyUnavailableError extends Error {}
+
+// SDK 错误日志可能含请求正文。仅记录业务层挑选的安全字段。
+const sdkLogger: Lark.Logger = { error() {}, warn() {}, info() {}, debug() {}, trace() {} };
 export class FeishuClient implements FeishuPort {
   private readonly client: Lark.Client;
   private ws: Lark.WSClient | null = null;
   private botOpenId: string | null = null;
+  private recallHandler?: (chatId: string, messageId: string) => void;
+  private connectionHandler?: (connected: boolean) => void;
   private messageHandler: ((message: IncomingMessage) => void) | null = null;
 
   constructor(
@@ -116,7 +133,7 @@ export class FeishuClient implements FeishuPort {
     this.client = new Lark.Client({
       appId: config.FEISHU_APP_ID as string,
       appSecret: config.FEISHU_APP_SECRET as string,
-      loggerLevel: Lark.LoggerLevel.info,
+      logger: sdkLogger,
     });
   }
 
@@ -125,43 +142,70 @@ export class FeishuClient implements FeishuPort {
     this.messageHandler = handler;
   }
 
+  onRecall(handler: (chatId: string, messageId: string) => void): void {
+    this.recallHandler = handler;
+  }
+
+  onConnectionChange(handler: (connected: boolean) => void): void {
+    this.connectionHandler = handler;
+  }
+
+  async *history(chatId: string, since: number, until: number, threads: string[]): AsyncGenerator<IncomingMessage> {
+    const bot = await this.getBotOpenId();
+    if (!bot) throw new Error('暂时无法确定机器人身份');
+    // 补拉共用应用额度，按页串行并留出请求余量。
+    yield* listHistory(async query => {
+      await delay(75);
+      return this.client.im.v1.message.list(query);
+    }, bot, chatId, since, until, threads);
+  }
+
+  async getHistoryMessage(chatId: string, messageId: string): Promise<IncomingMessage | null> {
+    const bot = await this.getBotOpenId();
+    if (!bot) throw new Error('暂时无法确定机器人身份');
+    await delay(75);
+    const response = await this.client.im.v1.message.get({
+      params: { user_id_type: 'open_id' }, path: { message_id: messageId },
+    }).catch((error: unknown) => {
+      const code = (error as { response?: { data?: { code?: number } } })?.response?.data?.code;
+      if (code === 230011 || code === 230110) return null;
+      throw error;
+    });
+    if (response === null || response.code === 230011 || response.code === 230110) return null;
+    const item = response.data?.items?.find(row => row.message_id === messageId);
+    if (response.code || !item || item.chat_id !== chatId) throw new Error('无法核验指定群消息');
+    if (item.deleted) return null;
+    const message = fromHistory(item, bot);
+    if (!message || (!message.edited && !message.text)) throw new Error('无法核验群消息内容');
+    return message;
+  }
+
   /** 建立飞书长连接。不依赖公网回调地址，容器在内网即可。 */
   async start(): Promise<void> {
     const dispatcher = new Lark.EventDispatcher({
       verificationToken: process.env.FEISHU_VERIFICATION_TOKEN,
       encryptKey: process.env.FEISHU_ENCRYPT_KEY,
+      logger: sdkLogger,
     }).register({
-      'im.message.receive_v1': async (data) => {
-        try {
-          const message = this.normalize(data as unknown as Record<string, unknown>);
-          if (!message) {
-            // 明确记录丢弃原因：字段缺失通常意味着事件结构变化
-            this.logger.warn({ raw: JSON.stringify(data).slice(0, 500) }, '飞书消息字段缺失，已丢弃');
-            return;
-          }
-          // 收到的每一条消息都留痕：没有这行日志 = 事件根本没到平台（飞书后台配置问题）
-          this.logger.info(
-            {
-              messageId: message.messageId,
-              chatType: message.chatType,
-              messageType: message.messageType,
-              textLength: message.text.length,
-              textPreview: message.text.slice(0, 40),
-              mentionedBot: message.mentionedBot,
-              senderOpenId: message.senderOpenId,
-            },
-            '收到飞书消息',
-          );
-          this.messageHandler?.(message);
-        } catch (error) {
-          this.logger.error({ err: String(error) }, '飞书消息解析失败');
-        }
+      'im.message.receive_v1': data => {
+        const message = normalizeMessage(data, this.botOpenId);
+        if (!message) return;
+        this.logger.info({ messageId: message.messageId, chatType: message.chatType,
+          messageType: message.messageType, mentionedBot: message.mentionedBot }, '收到飞书消息');
+        this.messageHandler?.(message);
+      },
+      'im.message.recalled_v1': data => {
+        if (data.chat_id && data.message_id) this.recallHandler?.(data.chat_id, data.message_id);
       },
     });
     this.ws = new Lark.WSClient({
       appId: this.config.FEISHU_APP_ID as string,
       appSecret: this.config.FEISHU_APP_SECRET as string,
-      loggerLevel: Lark.LoggerLevel.info,
+      logger: sdkLogger,
+      onReady: () => this.connectionHandler?.(true),
+      onReconnecting: () => this.connectionHandler?.(false),
+      onReconnected: () => this.connectionHandler?.(true),
+      onError: () => this.connectionHandler?.(false),
     });
     await this.ws.start({ eventDispatcher: dispatcher });
     this.logger.info({}, '飞书长连接已建立');
@@ -189,37 +233,39 @@ export class FeishuClient implements FeishuPort {
     return this.botOpenId;
   }
 
-  /** 发送文本消息到会话。 */
   async sendText(chatId: string, text: string): Promise<void> {
-    for (const chunk of splitText(text)) {
-      await this.client.im.v1.message.create({
-        params: { receive_id_type: 'chat_id' },
-        data: {
-          receive_id: chatId,
-          msg_type: 'text',
-          content: JSON.stringify({ text: chunk }),
-        },
-      });
-    }
+    for (const chunk of splitText(text)) await this.sendMessage(chunk, { chatId });
   }
 
-  /** 回复指定消息（在飞书里显示为对该消息的引用回复）。 */
   async replyText(messageId: string, text: string): Promise<void> {
-    const chunks = splitText(text);
-    for (let index = 0; index < chunks.length; index += 1) {
-      const chunk = chunks[index] as string;
-      if (index === 0) {
-        await this.client.im.v1.message.reply({
-          path: { message_id: messageId },
-          data: { msg_type: 'text', content: JSON.stringify({ text: chunk }) },
-        });
-      } else {
-        await this.client.im.v1.message.reply({
-          path: { message_id: messageId },
-          data: { msg_type: 'text', content: JSON.stringify({ text: chunk }) },
-        });
-      }
+    for (const chunk of splitText(text)) await this.sendMessage(chunk, { messageId });
+  }
+
+  // 通用 outbox 一条记录对应一次外部写操作，重试复用稳定 uuid。
+  replyTracked(messageId: string, text: string, uuid: string): Promise<string> {
+    return this.sendMessage(text, { messageId }, uuid);
+  }
+
+  sendTracked(chatId: string, text: string, uuid: string): Promise<string> {
+    return this.sendMessage(text, { chatId }, uuid);
+  }
+
+  private async sendMessage(text: string, target: { messageId: string } | { chatId: string }, uuid?: string): Promise<string> {
+    const data = { msg_type: 'text', content: JSON.stringify({ text }), uuid };
+    let code: number | undefined;
+    try {
+      const response = 'messageId' in target
+        ? await this.client.im.v1.message.reply({ path: { message_id: target.messageId }, data })
+        : await this.client.im.v1.message.create({
+            params: { receive_id_type: 'chat_id' }, data: { receive_id: target.chatId, ...data },
+          });
+      if (!response.code && response.data?.message_id) return response.data.message_id;
+      code = response.code;
+    } catch (error) {
+      code = (error as { response?: { data?: { code?: number } } }).response?.data?.code;
     }
+    if ('messageId' in target && (code === 230011 || code === 230110)) throw new ReplyUnavailableError('原消息已撤回或删除');
+    throw new Error('飞书未确认消息已发送，错误码 ' + (code ?? 'unknown'));
   }
 
   /**
@@ -258,59 +304,6 @@ export class FeishuClient implements FeishuPort {
       );
       return { profile: null, error: apiError };
     }
-  }
-
-  /** 把飞书事件归一化成平台内部结构。 */
-  private normalize(data: Record<string, unknown>): IncomingMessage | null {
-    const message = data.message as Record<string, unknown> | undefined;
-    const sender = data.sender as Record<string, unknown> | undefined;
-    if (!message) return null;
-    const senderId = (sender?.sender_id ?? {}) as Record<string, string>;
-    const messageId = String(message.message_id ?? '');
-    const chatId = String(message.chat_id ?? '');
-    if (!messageId || !chatId) return null;
-
-    const mentions = (message.mentions ?? []) as Array<{ id?: Record<string, string>; name?: string }>;
-    const botOpenId = this.botOpenId;
-    const mentionedOpenIds: string[] = [];
-    let mentionedBot = false;
-    for (const mention of mentions) {
-      const openId = mention.id?.open_id;
-      if (!openId) continue;
-      if (botOpenId && openId === botOpenId) {
-        mentionedBot = true;
-      } else {
-        mentionedOpenIds.push(openId);
-      }
-    }
-
-    const messageType = String(message.message_type ?? '');
-    let text = '';
-    if (messageType === 'text') {
-      text = extractText(String(message.content ?? ''));
-    }
-
-    return {
-      messageId,
-      chatId,
-      chatType: String(message.chat_type ?? ''),
-      threadId: message.thread_id ? String(message.thread_id) : null,
-      messageType,
-      text,
-      senderOpenId: senderId.open_id ?? '',
-      mentionedOpenIds,
-      mentionedBot,
-    };
-  }
-}
-
-/** 解析飞书文本消息 content。 */
-function extractText(content: string): string {
-  try {
-    const parsed = JSON.parse(content) as { text?: string };
-    return (parsed.text ?? '').trim();
-  } catch {
-    return '';
   }
 }
 
@@ -356,6 +349,10 @@ export class NoopFeishuClient implements FeishuPort {
   async sendText(): Promise<void> {}
 
   async replyText(): Promise<void> {}
+
+  async replyTracked(): Promise<string> {
+    throw new Error('飞书未启用');
+  }
 
   async getProfile(): Promise<ProfileLookup> {
     return { profile: null, error: null };

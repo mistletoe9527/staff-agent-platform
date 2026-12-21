@@ -8,6 +8,7 @@ export interface RunRow {
   agent_id: string;
   device_id: string;
   conversation_id: string;
+  task_id: string | null;
   prompt: string;
   /** 本次任务实际执行的工作目录（主工作区或某个子工作区） */
   cwd: string | null;
@@ -35,6 +36,7 @@ export interface Run {
   agentId: string;
   deviceId: string;
   conversationId: string;
+  taskId?: string;
   prompt: string;
   /** 本次任务实际执行的工作目录（主工作区或某个子工作区） */
   cwd: string | null;
@@ -63,6 +65,7 @@ export function toRun(row: RunRow): Run {
     agentId: row.agent_id,
     deviceId: row.device_id,
     conversationId: row.conversation_id,
+    taskId: row.task_id ?? undefined,
     prompt: row.prompt,
     cwd: row.cwd,
     status: row.status,
@@ -91,6 +94,7 @@ export function createRun(
     agentId: string;
     deviceId: string;
     conversationId: string;
+    taskId?: string;
     prompt: string;
     /** 指定在哪个工作区执行；为空时由 Agent 的主工作目录兜底 */
     cwd?: string | null;
@@ -103,15 +107,16 @@ export function createRun(
   const id = newId('run');
   const now = nowIso();
   db.prepare(
-    `INSERT INTO runs (id, agent_id, device_id, conversation_id, prompt, cwd, status, attempt, lease_id, lease_expires_at,
+    `INSERT INTO runs (id, agent_id, device_id, conversation_id, task_id, prompt, cwd, status, attempt, lease_id, lease_expires_at,
        result, error, duration_ms, input_tokens, output_tokens, session_ref, feishu_chat_id, feishu_message_id,
        created_by_open_id, created_at, started_at, ended_at)
-     VALUES (?, ?, ?, ?, ?, ?, 'queued', 0, NULL, NULL, NULL, NULL, NULL, 0, 0, ?, ?, ?, ?, ?, NULL, NULL)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 0, NULL, NULL, NULL, NULL, NULL, 0, 0, ?, ?, ?, ?, ?, NULL, NULL)`,
   ).run(
     id,
     input.agentId,
     input.deviceId,
     input.conversationId,
+    input.taskId ?? null,
     input.prompt,
     input.cwd ?? null,
     input.sessionRef,
@@ -125,6 +130,7 @@ export function createRun(
     agentId: input.agentId,
     deviceId: input.deviceId,
     conversationId: input.conversationId,
+    taskId: input.taskId,
     prompt: input.prompt,
     cwd: input.cwd ?? null,
     status: 'queued',
@@ -165,12 +171,11 @@ export function countQueuedRuns(db: Db, agentId: string): number {
 /**
  * 认领下一个任务。
  * 单实例 + 同步 SQLite，两步读写天然原子：先查候选，再带 status 条件更新。
- * 同一 Agent 串行执行，避免两个任务抢同一段会话上下文；
- * 但一台设备上可以有多个 Agent，所以按 Agent 集合认领，不同 Agent 之间互不阻塞。
+ * 旧会话保持串行。只有声明支持任务协议的设备才能在不同 Task 之间并发。
  */
 export function claimNextRun(
   db: Db,
-  input: { agentIds: string[]; deviceId: string; leaseMs: number },
+  input: { agentIds: string[]; deviceId: string; leaseMs: number; taskCapacity?: number },
 ): Run | null {
   if (input.agentIds.length === 0) return null;
   const placeholders = input.agentIds.map(() => '?').join(', ');
@@ -178,10 +183,21 @@ export function claimNextRun(
     .prepare(
       `SELECT * FROM runs r
        WHERE r.agent_id IN (${placeholders}) AND r.status = 'queued'
-         AND NOT EXISTS (SELECT 1 FROM runs r2 WHERE r2.agent_id = r.agent_id AND r2.status = 'running')
-       ORDER BY r.created_at ASC LIMIT 1`,
+         AND EXISTS (SELECT 1 FROM agents a JOIN devices d ON d.agent_id=a.id
+           WHERE a.id=r.agent_id AND a.status!='disabled' AND d.id=? AND d.status='active')
+         AND (
+           (r.task_id IS NULL AND NOT EXISTS (
+             SELECT 1 FROM runs x WHERE x.agent_id=r.agent_id AND x.status='running' AND x.task_id IS NULL
+           )) OR
+           (r.task_id IS NOT NULL AND EXISTS (
+             SELECT 1 FROM tasks t JOIN chat_cursors c ON c.chat_id=t.chat_id
+             WHERE t.id=r.task_id AND t.device_id=? AND t.status='QUEUED' AND t.run_id=r.id AND c.synced=1
+           ) AND (SELECT count(*) FROM runs x WHERE x.agent_id=r.agent_id AND x.status='running'
+             AND x.task_id IS NOT NULL) < ?)
+         )
+       ORDER BY r.created_at ASC, r.rowid ASC LIMIT 1`,
     )
-    .get(...input.agentIds) as unknown as RunRow | undefined;
+    .get(...input.agentIds, input.deviceId, input.deviceId, input.taskCapacity ?? 0) as unknown as RunRow | undefined;
   if (!candidate) return null;
   const leaseId = newToken(16);
   const now = nowIso();
@@ -193,6 +209,9 @@ export function claimNextRun(
     )
     .run(leaseId, isoAfterMs(input.leaseMs), now, input.deviceId, candidate.id);
   if (Number(result.changes) === 0) return null;
+  if (candidate.task_id) {
+    db.prepare("UPDATE tasks SET status='RUNNING', updated_at=? WHERE id=?").run(now, candidate.task_id);
+  }
   return toRun({
     ...candidate,
     status: 'running',
@@ -210,8 +229,9 @@ export function ackRun(
   input: { runId: string; deviceId: string; leaseId: string; leaseMs: number },
 ): boolean {
   const result = db
-    .prepare("UPDATE runs SET lease_expires_at = ? WHERE id = ? AND device_id = ? AND lease_id = ? AND status = 'running'")
-    .run(isoAfterMs(input.leaseMs), input.runId, input.deviceId, input.leaseId);
+    .prepare(`UPDATE runs SET lease_expires_at = ? WHERE id = ? AND device_id = ? AND lease_id = ? AND status = 'running' AND lease_expires_at >= ?
+       AND (task_id IS NULL OR EXISTS (SELECT 1 FROM agents a WHERE a.id=runs.agent_id AND a.status='active'))`)
+    .run(isoAfterMs(input.leaseMs), input.runId, input.deviceId, input.leaseId, nowIso());
   return Number(result.changes) > 0;
 }
 
@@ -290,6 +310,7 @@ export function reapExpiredLeases(
     db.prepare(
       `UPDATE runs SET status = 'queued', lease_id = NULL, lease_expires_at = NULL WHERE id = ?`,
     ).run(row.id);
+    if (row.task_id) db.prepare("UPDATE tasks SET status='QUEUED' WHERE run_id=?").run(row.id);
     requeued.push(toRun({ ...row, status: 'queued', lease_id: null, lease_expires_at: null }));
   }
   return { requeued, failed };

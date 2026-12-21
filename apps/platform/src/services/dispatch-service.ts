@@ -29,6 +29,7 @@ export class DispatchService {
 
   /** 处理一条非绑定码消息。 */
   async handle(message: IncomingMessage): Promise<void> {
+    if (message.chatType === 'group' && !message.mentionedBot) return;
     if (message.messageType !== 'text') {
       await this.client.replyText(message.messageId, '目前只支持文本指令。');
       return;
@@ -40,10 +41,6 @@ export class DispatchService {
     }
 
     const isGroup = message.chatType === 'group';
-    if (isGroup && !message.mentionedBot) {
-      // 群聊里没有 @机器人 的消息不对用户可见，静默忽略
-      return;
-    }
 
     let targetOpenId = message.senderOpenId;
     if (isGroup) {

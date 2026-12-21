@@ -11,6 +11,8 @@ Tasks come in from Feishu, run locally on the employee's machine, and every step
 
 </div>
 
+[Opt-in group tasks and rollback (Chinese)](docs/group-tasks.md) · [Local agent commands and adapter protocol (Chinese)](packages/bridge/TASKS.md)
+
 ---
 
 ## Contents
@@ -398,6 +400,8 @@ All configuration is via environment variables; no credentials live in the repo.
 | `FEISHU_OPEN_BASE` | `https://open.feishu.cn` | Use `open.larksuite.com` for Lark international |
 | `FEISHU_OAUTH_REDIRECT_URI` | empty | Callback for one-step QR binding |
 | `FEISHU_WEB_REDIRECT_URI` | derived | Employee Feishu login callback; defaults to `${PUBLIC_BASE_URL}/api/auth/feishu/callback` |
+| `TASK_CHAT_IDS` | empty | Comma-separated Feishu chat IDs that use [group tasks](docs/group-tasks.md). Requires full group message and history access. |
+| `TASK_RETENTION_DAYS` | `7` | Days to cache group message text (1–365). The clarification window is always 500 messages. |
 | `AGENT_TIMEOUT_SEC` | `1800` | Per-task timeout |
 | `POLL_HOLD_MS` | `25000` | Long-poll hold time, must be below the reverse proxy idle timeout |
 | `RUN_LEASE_MS` | `120000` | Task lease; expired leases are requeued |

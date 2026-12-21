@@ -155,6 +155,10 @@ export function registerAdminRoutes(app: FastifyInstance, deps: AdminRouteDeps):
     if ((query.confirm ?? '').trim().toLowerCase() !== agent.name.trim().toLowerCase()) {
       return reply.code(400).send({ ok: false, error: `确认参数不匹配：请带上 ?confirm=${encodeURIComponent(agent.name)}` });
     }
+    if (db.prepare(`SELECT 1 FROM tasks WHERE agent_id=?
+      AND status NOT IN ('COMPLETED','REJECTED','FAILED','EXPIRED','CANCELLED') LIMIT 1`).get(agent.id)) {
+      return reply.code(409).send({ ok: false, error: '仍有在途群任务，请先核对并结束任务。紧急停用可撤销设备令牌。' });
+    }
     const result = deleteAgentAccount(db, agent.id);
     audit(db, {
       actor: `admin@${request.ip}`,
@@ -168,6 +172,19 @@ export function registerAdminRoutes(app: FastifyInstance, deps: AdminRouteDeps):
     });
     logger.info({ agentId: agent.id, name: agent.name, ...result }, '数字员工已删除');
     return { ok: true, ...result };
+  });
+
+  // 群任务与同步健康状态。不要把群消息、凭据或外部事件暴露到管理列表。
+  app.get('/api/admin/group-tasks', async (request, reply) => {
+    if (!requireAdmin(request, reply)) return;
+    return {
+      groups: db.prepare(`SELECT chat_id AS chatId, seq, synced, checked_at AS checkedAt,
+        (SELECT count(*) FROM task_outbox o WHERE o.chat_id=c.chat_id AND o.delivered_at IS NULL) AS pendingReplies
+        FROM chat_cursors c WHERE enabled_at<>0`).all(),
+      items: db.prepare(`SELECT id, agent_id AS agentId, chat_id AS chatId, status, version, run_id AS runId,
+        start_seq AS startSeq, deadline_seq AS deadlineSeq, updated_at AS updatedAt
+        FROM tasks ORDER BY updated_at DESC LIMIT 100`).all(),
+    };
   });
 
   // 任务列表（按月窗口 + 游标分页）
@@ -193,6 +210,7 @@ export function registerAdminRoutes(app: FastifyInstance, deps: AdminRouteDeps):
     return {
       items: page.items.map((row) => ({
         id: row.id,
+        taskId: row.task_id,
         agentId: row.agent_id,
         agentName: row.agent_name,
         status: row.status,
@@ -219,6 +237,7 @@ export function registerAdminRoutes(app: FastifyInstance, deps: AdminRouteDeps):
     const steps = listSteps(db, run.id);
     return {
       id: run.id,
+      taskId: run.taskId,
       agentId: run.agentId,
       agentName: agent?.name ?? '未知 Agent',
       status: run.status,

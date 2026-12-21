@@ -65,7 +65,8 @@ export class PiAdapter implements RuntimeAdapter {
     if (plan.error) {
       return { ok: false, result: '', sessionRef, inputTokens: 0, outputTokens: 0, error: plan.error };
     }
-    const child = spawnCli(plan.command, args, { cwd: options.cwd });
+    options.onSession?.(sessionRef);
+    const child = spawnCli(plan.command, args, { cwd: options.cwd, taskEnv: options.taskEnv });
     const unbind = bindAbort(child, options.signal);
 
     let finalText = '';

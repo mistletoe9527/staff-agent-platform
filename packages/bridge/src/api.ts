@@ -1,6 +1,9 @@
+import { RunAssignmentSchema } from '@staff-agent/shared';
 import type {
   EnrollPollResponse,
   PollResponse,
+  PollRequest,
+  TaskAction,
   RegisterRequest,
   RegisterResponse,
   RunAssignment,
@@ -59,15 +62,7 @@ export class PlatformApi {
    * @param signal 中断信号（退出时取消挂起请求）
    */
   async poll(
-    payload: {
-      state: 'idle' | 'busy';
-      activeRuns: number;
-      runtimeVersion?: string;
-      bridgeVersion?: string;
-      /** 主工作区目录与职责：平台只用来展示，不参与路由 */
-      cwd?: string;
-      description?: string | null;
-    },
+    payload: PollRequest,
     signal: AbortSignal,
   ): Promise<PollResponse> {
     return this.request<PollResponse>('POST', '/api/bridge/poll', payload, {
@@ -77,8 +72,14 @@ export class PlatformApi {
   }
 
   /** 认领任务。 */
-  async ack(runId: string, leaseId: string): Promise<void> {
-    await this.request('POST', `/api/bridge/runs/${encodeURIComponent(runId)}/ack`, { leaseId });
+  async ack(runId: string, leaseId: string, timeoutMs?: number): Promise<void> {
+    await this.request('POST', `/api/bridge/runs/${encodeURIComponent(runId)}/ack`, { leaseId }, { timeoutMs, retry: !timeoutMs });
+  }
+
+  /** 任务动作携带稳定请求 ID。唤醒由本机持久队列负责重投。 */
+  async taskAction(taskId: string, body: TaskAction): Promise<Record<string, unknown>> {
+    return this.request('POST', `/api/bridge/tasks/${encodeURIComponent(taskId)}/action`, body,
+      body.action === 'wake' || body.action === 'waiting' ? { retry: false, timeoutMs: 5_000 } : { timeoutMs: 12_000 });
   }
 
   /** 上报步骤。 */
@@ -152,7 +153,5 @@ function errorMessage(payload: Record<string, unknown>, status: number): string 
 
 /** 判断任务包是否完整（防御性检查，避免平台协议变更导致网关崩溃）。 */
 export function isRunAssignment(value: unknown): value is RunAssignment {
-  if (!value || typeof value !== 'object') return false;
-  const run = value as Partial<RunAssignment>;
-  return typeof run.runId === 'string' && typeof run.leaseId === 'string' && typeof run.prompt === 'string';
+  return RunAssignmentSchema.safeParse(value).success;
 }

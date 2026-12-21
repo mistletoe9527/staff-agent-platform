@@ -226,12 +226,17 @@ export function planSpawn(command: string, cwd: string): SpawnPlan {
 export function spawnCli(
   command: string,
   args: string[],
-  options: { cwd: string; env?: NodeJS.ProcessEnv },
+  options: { cwd: string; env?: NodeJS.ProcessEnv; taskEnv?: NodeJS.ProcessEnv },
 ): ChildProcess {
   const bin = resolveExecutable(command) ?? command;
+  const env = { ...(options.env ?? cliEnv(bin)) };
+  // 子进程不能继承启动网关时偶然保留的旧任务通道。
+  for (const key of Object.keys(env)) if (key.startsWith('SA_TASK_')) delete env[key];
+  Object.assign(env, options.taskEnv);
+  if (env.SA_TASK_BIN) env.PATH = env.SA_TASK_BIN + delimiter + env.PATH;
   const child = spawn(bin, args, {
     cwd: options.cwd,
-    env: options.env ?? cliEnv(bin),
+    env,
     stdio: ['pipe', 'pipe', 'pipe'],
     // Windows 的 npm shim 是 .cmd，只能经 cmd.exe 启动
     shell: needsShell(bin),

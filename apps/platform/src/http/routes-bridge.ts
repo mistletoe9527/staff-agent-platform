@@ -1,6 +1,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { RunAssignment } from '@staff-agent/shared';
 import {
+  TaskActionSchema,
   AckRequestSchema,
   EnrollPollRequestSchema,
   PollRequestSchema,
@@ -14,6 +15,8 @@ import { findActiveDeviceByAgent, findDeviceByTokenHash, touchDevice, upsertDevi
 import { findAgentById, updateAgent } from '../domain/agents.js';
 import { createEnrollCode } from '../domain/enroll.js';
 import { ackRun, finishRun, type Run, type RunRow } from '../domain/runs.js';
+import { assignment, getTask } from '../domain/tasks.js';
+import { TaskActions, TaskError } from '../services/task-actions.js';
 import { updateConversationSession } from '../domain/conversations.js';
 import type { EnrollService } from '../services/enroll-service.js';
 import type { Inbox } from '../services/inbox.js';
@@ -29,6 +32,7 @@ export interface BridgeRouteDeps {
   inbox: Inbox;
   enroll: EnrollService;
   notifier: RunNotifier;
+  verifyTask: (taskId: string) => Promise<boolean>;
   logger: Logger;
 }
 
@@ -55,9 +59,11 @@ function authenticate(request: FastifyRequest, db: Db): Device | null {
  * 平台不再拼工作区说明、也不再解析 `#名字`：工作区路由全部发生在员工本机
  * （网关读本地配置决定 cwd），这里只把任务原样下发。
  */
-function toAssignment(run: Run, config: Config): RunAssignment {
+function toAssignment(run: Run, config: Config, db: Db): RunAssignment {
   return {
     runId: run.id,
+    leaseMs: config.RUN_LEASE_MS,
+    task: run.taskId ? assignment(getTask(db, run.taskId)!) : undefined,
     leaseId: run.leaseId as string,
     agentId: run.agentId,
     conversationId: run.conversationId,
@@ -75,6 +81,33 @@ function toAssignment(run: Run, config: Config): RunAssignment {
  */
 export function registerBridgeRoutes(app: FastifyInstance, deps: BridgeRouteDeps): void {
   const { db, config, inbox, enroll, notifier, logger } = deps;
+
+  const tasks = new TaskActions(db, inbox);
+  function taskError(error: unknown, reply: FastifyReply) {
+    if (!(error instanceof TaskError)) throw error;
+    return reply.code(error.httpStatus).send({ ok: false, code: error.code, error: error.message });
+  }
+
+  app.post('/api/bridge/tasks/:taskId/action', async (request, reply) => {
+    const device = authenticate(request, db);
+    if (!device?.agentId) return unauthorized(reply, '设备未绑定');
+    const parsed = TaskActionSchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ ok:false, code:'INVALID_ACTION', error:'任务参数格式错误' });
+    try {
+      const { taskId } = request.params as { taskId: string };
+      const result = tasks.handle(device, taskId, parsed.data);
+      // 先校验设备和本轮等待，再向飞书复核确认消息，最后重读等待状态。
+      // 在异步核验期间发生的撤销、唤醒或换机不能沿用旧快照。
+      if (parsed.data.action !== 'waiting' || result.waiting !== true) return result;
+      const verified = await deps.verifyTask(taskId);
+      const freshDevice = authenticate(request, db);
+      if (!freshDevice) return unauthorized(reply, '设备令牌无效');
+      const fresh = tasks.handle(freshDevice, taskId, parsed.data);
+      return verified ? fresh : { ...fresh, waiting: false };
+    } catch (error) {
+      return taskError(error, reply);
+    }
+  });
 
   // 注册设备并生成绑定码（无需认证：此时还没有令牌）
   app.post('/api/bridge/register', async (request, reply) => {
@@ -144,8 +177,10 @@ export function registerBridgeRoutes(app: FastifyInstance, deps: BridgeRouteDeps
       deviceId: device.id,
       leaseMs: config.RUN_LEASE_MS,
       holdMs: config.POLL_HOLD_MS,
+      taskCapacity: parsed.data.taskProtocol === 1 && parsed.data.activeRuns < (parsed.data.taskCapacity ?? 1)
+        ? (parsed.data.taskCapacity ?? 1) : 0,
     });
-    return { run: run ? toAssignment(run, config) : null, serverTime: new Date().toISOString() };
+    return { run: run ? toAssignment(run, config, db) : null, serverTime: new Date().toISOString() };
   });
 
   // 认领确认，刷新租约
@@ -178,9 +213,11 @@ export function registerBridgeRoutes(app: FastifyInstance, deps: BridgeRouteDeps
       | RunRow
       | undefined;
     if (!run) return reply.code(404).send({ ok: false, error: '任务不存在' });
-    if (run.status !== 'running') {
+    if (run.status !== 'running' || run.lease_id !== parsed.data.leaseId) {
       return reply.code(409).send({ ok: false, error: '任务已结束', code: 'RUN_CLOSED' });
     }
+    // 通用任务的工具输出可能包含本地资料，禁止把原始 trace 传到平台。
+    if (run.task_id) return { ok:true, accepted:0 };
     const accepted = ingestSteps(db, run.id, parsed.data.steps, config.TRACE_MAX_SUMMARY_CHARS);
     return { ok: true, accepted };
   });
@@ -193,6 +230,15 @@ export function registerBridgeRoutes(app: FastifyInstance, deps: BridgeRouteDeps
     const parsed = RunReportRequestSchema.safeParse(request.body);
     if (!parsed.success) {
       return reply.code(400).send({ ok: false, error: parsed.error.issues.map((i) => i.message).join('; ') });
+    }
+    const row = db.prepare('SELECT task_id FROM runs WHERE id=? AND device_id=?').get(params.runId,device.id);
+    if (row?.task_id) {
+      try {
+        tasks.report(device,String(row.task_id),params.runId,parsed.data);
+        return {ok:true};
+      } catch (error) {
+        return taskError(error,reply);
+      }
     }
     const updated = finishRun(db, {
       runId: params.runId,

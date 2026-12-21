@@ -5,6 +5,13 @@
 
 ## Unreleased
 
+**飞书群任务与本地网关**
+
+- 平台按群维护消息顺序，为每个请求分配独立会话。第 500 条后续成员消息仍可补充需求，超出窗口后只核对已有证据。
+- 新增 `sa task` 命令，支持检索群上下文、追问与确认、等待外部结果、唤醒及取消。已绑定的设备可继续使用，启用群任务前请升级网关。
+- SQLite 迁移至 v7，新增群消息、任务、问题、事件、外部等待及回复队列表，并为 `runs` 增加可空的 `task_id`。升级前请备份数据库。
+- `TASK_CHAT_IDS` 默认为空，`TASK_RETENTION_DAYS` 默认为 7 天。部署和回退步骤见[群任务指南](docs/group-tasks.md)。
+
 **网关：Windows 可执行文件解析**
 
 - 修复 Windows 上 `sa doctor` / 任务启动报 `spawn pi|claude|codex ENOENT`：npm 全局安装会同时装

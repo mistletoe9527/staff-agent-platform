@@ -3,6 +3,7 @@ import { Command } from 'commander';
 import { z } from 'zod';
 import { AgentRuntimeSchema, type AgentRuntime } from '@staff-agent/shared';
 import { PlatformApi } from './api.js';
+import { registerTaskCommands } from './task-cli.js';
 import { readConfig, writeConfig, clearConfig, ConfigHandle } from './config.js';
 import { isRunning, readPid, startDaemon, stopDaemon, safeUnlinkPid } from './daemon.js';
 import { login } from './login.js';
@@ -19,6 +20,8 @@ program
   .name('sa')
   .description('本地 Agent 网关：把公司平台的任务交给本机 pi / Claude Code / Codex 执行（简写 sa，兼容旧命令 staff-agent）')
   .version(BRIDGE_VERSION);
+
+registerTaskCommands(program);
 
 /** 解析运行时参数。 */
 function parseRuntime(value: string): AgentRuntime {
