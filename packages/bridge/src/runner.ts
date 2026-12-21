@@ -180,7 +180,7 @@ export class Runner {
 
     try {
       // 群任务只使用本机指定的主工作区。路径错误不能回退到旧工作区。
-      const cwd = run.task ? taskCwd(config.cwd) : ensureCwd(selected?.cwd ?? run.cwd ?? config.cwd);
+      const cwd = run.task ? taskCwd(config.cwd, config.taskCwd) : ensureCwd(selected?.cwd ?? run.cwd ?? config.cwd);
       if (run.task) {
         channel = await openTaskChannel(this.api, run, run.task, controller.signal, () => {
           // 先让命令收到成功回执、运行时保存会话。如仍未主动结束，限时释放本地并发槽。
@@ -285,11 +285,11 @@ function keepLease(api: PlatformApi, run: RunAssignment, handled: () => boolean,
   return stop;
 }
 
-function taskCwd(defaultCwd: string): string {
-  const path = process.env.STAFF_AGENT_TASK_CWD;
+function taskCwd(defaultCwd: string, configured?: string): string {
+  const path = process.env.STAFF_AGENT_TASK_CWD || configured;
   if (!path) return ensureCwd(defaultCwd);
   if (!isAbsolute(path) || !statSync(path, { throwIfNoEntry: false })?.isDirectory()) {
-    log('error', 'STAFF_AGENT_TASK_CWD 必须是已存在的绝对目录，拒绝执行群任务');
+    log('error', 'taskCwd 或 STAFF_AGENT_TASK_CWD 必须是已存在的绝对目录，拒绝执行群任务');
     throw new Error('群任务工作区配置无效');
   }
   return path;

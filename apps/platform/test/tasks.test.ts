@@ -280,3 +280,48 @@ test('监听器检查期间更正或飞书校验失败，均不允许继续旧�
   assert.equal((await check()).waiting,false);
   assert.equal((await f.poll())!.task?.trigger,'answer');
 });
+
+test('单独 @ 已绑定成员只在明确启用的群受理，其他成员、闲聊和多目标不触发', async t => {
+  for (const grants of ['', 'different', 'different, chat']) {
+    const f = await setup(undefined, grants);
+    t.after(async () => { await f.app.close(); f.db.close(); });
+    f.emit('user', '普通聊天');
+    f.emit('user', '@_user_1 无关消息', {mentionedOpenIds:['unbound']});
+    f.emit('user', '@_user_1 @_user_2 两个目标', {mentionedOpenIds:['owner','unbound']});
+    f.emit('user', '@_user_1 确认', {mentionedOpenIds:['owner']});
+    assert.equal(await f.poll(), null);
+    assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM task_outbox').get()?.n, 0);
+    f.emit('new-member','@_user_1 整理周报',{mentionedOpenIds:['owner']});
+    const run = await f.poll();
+    if (grants.includes('chat')) {
+      assert.equal(run?.task?.creatorId,'new-member');
+      assert.equal(run?.prompt,'整理周报');
+      assert.equal(run?.task?.trigger,'request');
+    } else assert.equal(run, null);
+    const dual = f.start('second-member','双 @');
+    assert.equal((await f.poll())?.task?.id,dual.id);
+  }
+});
+
+test('按群派单保留发起人。同群另一人可以新开任务，不得代答或跨单确认', async t => {
+  const f=await setup(undefined,'chat');
+  t.after(async()=>{ await f.app.close(); f.db.close(); });
+  const mention = { mentionedOpenIds:['owner'] };
+  f.emit('alice','@_user_1 请处理',mention);
+  const first=(await f.poll())!;
+  await f.action(first,'ask',{text:'确认这项操作？',confirmation:true});
+  await f.outbox.drain(); await f.outbox.drain();
+  const parentId=f.sent.at(-1)!.id;
+  f.emit('bob','@_user_1 确认',{...mention,parentId});
+  assert.equal(await f.poll(),null);
+  f.emit('bob','@_user_1 请处理',mention);
+  const second=(await f.poll())!;
+  assert.notEqual(first.task!.id,second.task!.id);
+  assert.equal(second.task!.creatorId,'bob');
+  f.emit('alice','@_user_1 确认',{...mention,parentId});
+  const answer=(await f.poll())!;
+  assert.equal(answer.task?.id,first.task!.id);
+  assert.equal(answer.task?.trigger,'answer');
+  assert.equal((await f.action(answer,'context')).questions[0].answer.senderId,'alice');
+  assert.equal(f.db.prepare('SELECT count(*) AS n FROM tasks').get()?.n,2);
+});

@@ -52,7 +52,7 @@ async function main(): Promise<void> {
   const notifier = new RunNotifier(db, feishu, logger);
 
   const groups = new Set(config.TASK_CHAT_IDS);
-  const taskRouter = new TaskRouter(db, inbox);
+  const taskRouter = new TaskRouter(db, inbox, new Set(config.TASK_MEMBER_MENTION_CHAT_IDS));
   const taskActions = new TaskActions(db, inbox);
   const outbox = new TaskOutbox(db, feishu, logger);
   const stream = new ChatStream({

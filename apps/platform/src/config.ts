@@ -11,6 +11,8 @@ const emptyAsUndefined = <T extends z.ZodTypeAny>(schema: T) =>
  * 平台配置：全部来自环境变量，代码里不出现任何飞书凭证。
  * 校验失败直接退出进程，避免半配置状态跑起来。
  */
+const chatIds = z.string().default('').transform(v => [...new Set(v.split(',').map(x => x.trim()).filter(Boolean))]);
+
 const EnvSchema = z.object({
   NODE_ENV: z.enum(['development', 'production', 'test']).default('production'),
   /** 监听端口 */
@@ -26,7 +28,9 @@ const EnvSchema = z.object({
   PUBLIC_BASE_URL: emptyAsUndefined(z.string().url()),
 
   /** 仅在明确授权且已开通全群接收和历史权限的群启用。 */
-  TASK_CHAT_IDS: z.string().default('').transform(v => [...new Set(v.split(',').map(x => x.trim()).filter(Boolean))]),
+  TASK_CHAT_IDS: chatIds,
+  /** 此列表本身不启用群历史。只有两份列表都包含的群，才允许单独 @ 已绑定成员。 */
+  TASK_MEMBER_MENTION_CHAT_IDS: chatIds,
   TASK_RETENTION_DAYS: z.coerce.number().int().min(1).max(365).default(7),
   /** 飞书应用凭证 */
   FEISHU_APP_ID: emptyAsUndefined(z.string().min(1)),

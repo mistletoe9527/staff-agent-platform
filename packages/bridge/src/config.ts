@@ -43,6 +43,8 @@ const ConfigSchema = z.object({
    * 老配置没有这个字段，默认空数组；这类数据不上传平台，换机需要重新添加。
    */
   workspaces: z.array(WorkspaceSchema).default([]),
+  /** 仅本机使用。保留群任务目录设置，避免重启后进入私聊工作区。 */
+  taskCwd: z.string().min(1).optional(),
   /** 仅影响支持任务协议的服务端。 */
   taskCapacity: z.number().int().min(1).max(8).optional(),
   /** 登录时间 */

@@ -21,7 +21,10 @@ const possibleField = /@|https?:|\b[a-z0-9-]+(?:\.[a-z0-9-]+)+\b|\d|[一二两�
 const yes = /^(确认|执行|好的?|同意|可以|加吧|是的?|yes|ok)[。！!]?$/i;
 
 export class TaskRouter {
-  constructor(private db: Db, private inbox: Inbox) {}
+  constructor(
+    private db: Db, private inbox: Inbox,
+    private memberMentionChats: ReadonlySet<string> = new Set(),
+  ) {}
 
   receive(m: StoredMessage): void {
     atomic(this.db, () => {
@@ -48,9 +51,18 @@ export class TaskRouter {
     const refs = [...new Set(text.match(taskRef)?.map(id => id.toUpperCase()))];
     const linked = this.linked(m, m.parentId);
     const direct = linked?.task_id;
-    // 明确的新双 @ 请求可处于同一话题，不能仅靠话题 ID 将其吞入旧任务。
-    if (m.mentionedBot && m.mentionedOpenIds.length && !refs.length && !linked?.question_id &&
-        !(direct && (yes.test(text) || cancelRequest.test(text)))) {
+    // 仅在显式开启的群接收单独 @ 成员。普通同事之间的 @ 不应触发回复或成为候选答案。
+    const singleMention = !m.mentionedBot && this.memberMentionChats.has(m.chatId) &&
+      m.mentionedOpenIds.length > 0;
+    if (singleMention) {
+      if (m.mentionedOpenIds.length !== 1 || !text || /^\d{6}$/.test(text)) return;
+      const target = findAgentByOpenId(db, m.mentionedOpenIds[0]!);
+      if (target?.status !== 'active' || !findActiveDeviceByAgent(db, target.id)) return;
+    }
+    // 回复当前问题或带任务号时优先恢复对应任务，不能把一句确认派成新的业务请求。
+    const assigned = (m.mentionedBot || singleMention) && m.mentionedOpenIds.length > 0;
+    if (assigned && !refs.length && !linked?.question_id &&
+        !((direct || singleMention) && (yes.test(text) || cancelRequest.test(text)))) {
       this.create(m, text);
       return;
     }
@@ -91,9 +103,9 @@ export class TaskRouter {
       return;
     }
     const explicit = Boolean(refs.length || direct);
-    if (m.mentionedBot && m.mentionedOpenIds.length && !db.prepare(
+    if (assigned && (m.mentionedOpenIds.length !== 1 || !db.prepare(
       'SELECT 1 FROM agents WHERE id=? AND feishu_open_id=?',
-    ).get(t.agent_id, m.mentionedOpenIds[0]!)) {
+    ).get(t.agent_id, m.mentionedOpenIds[0]!))) {
       reply('被指派人与原任务不一致，请核对后重新回复。');
       return;
     }
