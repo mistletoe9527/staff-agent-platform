@@ -11,3 +11,4 @@ coverage/
 apps/web/dist/
 .pack/
 .idea/
+packages/bridge/.task-preview/

@@ -1,3 +1,4 @@
+import { TaskAssignmentSchema } from './tasks.js';
 import { z } from 'zod';
 import {
   AgentRuntimeSchema,
@@ -67,6 +68,8 @@ export type EnrollPollResponse = z.infer<typeof EnrollPollResponseSchema>;
 
 /** 长轮询请求：携带运行时状态，平台据此判断在线与忙闲。 */
 export const PollRequestSchema = z.object({
+  taskProtocol: z.literal(1).optional(),
+  taskCapacity: z.number().int().min(1).max(8).optional(),
   state: BridgeStateSchema,
   activeRuns: z.number().int().min(0).max(64),
   runtimeVersion: z.string().max(64).optional(),
@@ -80,6 +83,8 @@ export type PollRequest = z.infer<typeof PollRequestSchema>;
 
 /** 一个待执行任务。租约在 poll 时生成，ack/report/steps 都必须带。 */
 export const RunAssignmentSchema = z.object({
+  task: TaskAssignmentSchema.optional(),
+  leaseMs: z.number().int().positive().optional(),
   runId: z.string(),
   leaseId: z.string(),
   /** 执行本任务的 Agent（同一台机器可能有多个 Agent） */

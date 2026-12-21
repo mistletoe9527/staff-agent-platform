@@ -11,6 +11,8 @@
 
 </div>
 
+[群任务配置与回退](docs/group-tasks.md) · [本地 Agent 命令与适配器协议](packages/bridge/TASKS.md)
+
 ---
 
 ## 目录

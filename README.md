@@ -11,6 +11,8 @@ Tasks come in from Feishu, run locally on the employee's machine, and every step
 
 </div>
 
+[Opt-in group tasks and rollback (Chinese)](docs/group-tasks.md) · [Local agent commands and adapter protocol (Chinese)](packages/bridge/TASKS.md)
+
 ---
 
 ## Contents

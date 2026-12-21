@@ -9,7 +9,8 @@
     "staff-agent": "./dist/cli.js"
   },
   "files": [
-    "dist"
+    "dist",
+    "TASKS.md"
   ],
   "engines": {
     "node": ">=22.5.0"
@@ -17,7 +18,8 @@
   "scripts": {
     "build": "tsup",
     "dev": "tsx src/cli.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test test/tasks.test.ts test/roundtrip.test.ts"
   },
   "dependencies": {
     "commander": "^13.0.0",

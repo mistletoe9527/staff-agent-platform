@@ -67,7 +67,8 @@ export class ClaudeAdapter implements RuntimeAdapter {
       return { ok: false, result: '', sessionRef, inputTokens: 0, outputTokens: 0, error: plan.error };
     }
 
-    const child = spawnCli(plan.command, args, { cwd: options.cwd });
+    options.onSession?.(sessionRef);
+    const child = spawnCli(plan.command, args, { cwd: options.cwd, taskEnv: options.taskEnv });
     const unbind = bindAbort(child, options.signal);
 
     let finalText = '';
@@ -90,6 +91,7 @@ export class ClaudeAdapter implements RuntimeAdapter {
         if (type === 'system') {
           if (event.subtype === 'init' && typeof event.session_id === 'string') {
             sessionId = event.session_id;
+            options.onSession?.(sessionId);
           }
           continue;
         }

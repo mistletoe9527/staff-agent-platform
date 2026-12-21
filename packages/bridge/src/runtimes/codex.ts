@@ -62,7 +62,7 @@ export class CodexAdapter implements RuntimeAdapter {
       return { ok: false, result: '', sessionRef: options.sessionRef ?? '', inputTokens: 0, outputTokens: 0, error: plan.error };
     }
 
-    const child = spawnCli(plan.command, args, { cwd: options.cwd });
+    const child = spawnCli(plan.command, args, { cwd: options.cwd, taskEnv: options.taskEnv });
     const unbind = bindAbort(child, options.signal);
 
     let finalText = '';
@@ -84,7 +84,10 @@ export class CodexAdapter implements RuntimeAdapter {
       for await (const event of readChildJsonLines(child)) {
         const type = String(event.type ?? '');
         if (type === 'thread.started') {
-          if (typeof event.thread_id === 'string') threadId = event.thread_id;
+          if (typeof event.thread_id === 'string') {
+            threadId = event.thread_id;
+            options.onSession?.(threadId);
+          }
           continue;
         }
         if (type === 'item.started') {

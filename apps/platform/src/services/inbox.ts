@@ -1,4 +1,5 @@
 import type { Db } from '../db/client.js';
+import { atomic } from '../domain/tasks.js';
 import { claimNextRun, type Run } from '../domain/runs.js';
 
 /** 等待者：某个 Agent 有新任务时立即唤醒对应的长轮询请求。 */
@@ -67,14 +68,16 @@ export class Inbox {
     deviceId: string;
     leaseMs: number;
     holdMs: number;
+    taskCapacity?: number;
   }): Promise<Run | null> {
     const deadline = Date.now() + input.holdMs;
     for (;;) {
-      const run = claimNextRun(this.db, {
+      const run = atomic(this.db, () => claimNextRun(this.db, {
         agentIds: input.agentIds,
         deviceId: input.deviceId,
         leaseMs: input.leaseMs,
-      });
+        taskCapacity: input.taskCapacity,
+      }));
       if (run) return run;
       const remaining = deadline - Date.now();
       if (remaining <= 0) return null;

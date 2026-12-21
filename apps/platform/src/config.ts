@@ -25,6 +25,9 @@ const EnvSchema = z.object({
    */
   PUBLIC_BASE_URL: emptyAsUndefined(z.string().url()),
 
+  /** 仅在明确授权且已开通全群接收和历史权限的群启用。 */
+  TASK_CHAT_IDS: z.string().default('').transform(v => [...new Set(v.split(',').map(x => x.trim()).filter(Boolean))]),
+  TASK_RETENTION_DAYS: z.coerce.number().int().min(1).max(365).default(7),
   /** 飞书应用凭证 */
   FEISHU_APP_ID: emptyAsUndefined(z.string().min(1)),
   FEISHU_APP_SECRET: emptyAsUndefined(z.string().min(1)),

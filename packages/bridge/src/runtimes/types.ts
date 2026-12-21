@@ -18,6 +18,10 @@ export interface RunOptions {
   cwd: string;
   /** 上一轮留下的运行时会话标识；为空表示新会话 */
   sessionRef: string | null;
+  /** 仅注入当前运行，绝不修改共享进程的 process.env。 */
+  taskEnv?: NodeJS.ProcessEnv;
+  /** 让运行中的命令能将运行时会话标识和挂起动作一起提交。 */
+  onSession?: (sessionRef: string) => void;
   /** 超时毫秒 */
   timeoutMs: number;
   /** 中断信号（超时或进程退出时触发） */

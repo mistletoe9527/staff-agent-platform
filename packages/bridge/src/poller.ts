@@ -1,6 +1,7 @@
 import type { PollResponse } from '@staff-agent/shared';
 import { PlatformApi, PlatformError, isRunAssignment } from './api.js';
 import type { ConfigHandle } from './config.js';
+import { WakeOutbox } from './task-wakes.js';
 import { Runner } from './runner.js';
 import { log, errorText } from './log.js';
 import { createAdapter } from './runtimes/index.js';
@@ -13,7 +14,7 @@ export { BRIDGE_VERSION };
  * 长轮询主循环。
  *
  * 关键设计：轮询与执行并行。
- * 平台侧同一 Agent 串行（有 running 时不发新任务），所以并行轮询不会导致并发执行，
+ * 平台侧按任务加锁并限制同设备并发，旧协议仍串行，
  * 但能保证「任务执行 30 分钟」期间心跳不断，管理员看到的永远是在线。
  */
 export class Poller {
@@ -49,6 +50,10 @@ export class Poller {
     });
 
     const runner = new Runner(this.api, this.config);
+    const wakes = new WakeOutbox(this.api, initial);
+    void wakes.drain();
+    const wakeTimer = setInterval(() => void wakes.drain(), 10_000);
+    wakeTimer.unref();
     let backoffMs = 1_000;
 
     while (!signal.aborted && !this.stopping) {
@@ -59,6 +64,8 @@ export class Poller {
           {
             state: this.active > 0 ? 'busy' : 'idle',
             activeRuns: this.active,
+            taskProtocol: 1,
+            taskCapacity: config.taskCapacity ?? 2,
             runtimeVersion: this.runtimeVersion,
             bridgeVersion: BRIDGE_VERSION,
             // 主工作区只报上去展示；子工作区（#名字）完全留在本机
@@ -95,6 +102,7 @@ export class Poller {
         backoffMs = Math.min(backoffMs * 2, 30_000);
       }
     }
+    clearInterval(wakeTimer);
     // 等待正在执行的任务收尾
     while (this.active > 0) {
       await sleep(500, signal);
