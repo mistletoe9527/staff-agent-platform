@@ -31,6 +31,7 @@ async function execute(action: string, explicitTask: string | undefined, options
   }
 
   if (action === 'wake' || action === 'waiting') {
+    if (process.env.SA_TASK_TRIGGER === 'followup') return invalid('消息分类期间不能操作外部等待');
     TaskAssignmentSchema.shape.id.parse(taskId);
     const config = readConfig();
     if (!config) return invalid('请先运行 sa login');
@@ -59,6 +60,8 @@ export function registerTaskCommands(program: Command): void {
   const descriptions = {
     image: '取当前任务关联图片到本轮私有目录，图片序号从 1 开始',
     context: '读取任务、问题和答复', messages: '按群内序号分页检索', search: '按关键词搜索上下文',
+    ignore: '静默忽略无关消息，继续原等待', busy: '提醒先完成当前任务',
+    cancel: '发起人要求取消当前任务', accept: '把一条后续消息作为普通问题的答复',
     ask: '在原会话提问并暂停', progress: '向原会话反馈进度', suspend: '等待外部执行并释放当前运行',
     waiting: '检查指定外部等待轮次是否仍有效', expire: '报告澄清窗口已过且已核验实际影响',
     wake: '由本地适配器唤醒指定等待轮次', complete: '报告任务成功', reject: '拒绝不属于职责的请求',
@@ -81,7 +84,10 @@ export function registerTaskCommands(program: Command): void {
       if (action === 'wake') command.requiredOption('--request-id <id>', '同一事件重试必须复用该 ID');
       else if (!external) command.option('--request-id <id>', '幂等请求 ID，默认自动生成');
       if (action === 'suspend' || external) command.requiredOption('--wait-id <id>', '本轮唯一等待标识');
-      else command.option('--text <text>', '用户可见文本').option('--text-file <path>', 'UTF-8 文件，用 - 从 stdin 读取');
+      else if (action === 'accept') command.requiredOption('--message-id <id>', '当前候选消息的 ID');
+      else if (!['ignore', 'busy', 'cancel'].includes(action)) {
+        command.option('--text <text>', '用户可见文本').option('--text-file <path>', 'UTF-8 文件，用 - 从 stdin 读取');
+      }
       if (action === 'ask') command.option('--confirmation', '要求明确确认');
     }
     command.action(async (taskId: string | undefined, options: Options) => {

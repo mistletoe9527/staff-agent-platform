@@ -1,11 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { TASK_WINDOW } from '@staff-agent/shared';
+import { CLARIFICATION_MS } from '@staff-agent/shared';
 import type { Db } from '../db/client.js';
 import { findAgentByOpenId } from '../domain/agents.js';
 import { findActiveDeviceByAgent } from '../domain/devices.js';
 import { upsertConversation } from '../domain/conversations.js';
 import {
-  atomic, closeQuestion, finishTask, getTask, invalidateRun, isFinal, queueTurn,
+  acceptAnswer, atomic, stopTask, getTask, invalidateRun, isFinal, queueTurn,
   type Question, type TaskRow,
 } from '../domain/tasks.js';
 import { getMessage, type StoredMessage } from '../feishu/stream.js';
@@ -15,10 +15,9 @@ import { enqueueReply } from './task-outbox.js';
 
 const clean = (s: string) => s.replace(/@_user_\d+|@_all/g, ' ').trim();
 const taskRef = /\bT[0-9a-f]{10}\b/gi;
-const cancelRequest = /^(取消任务|取消|停止任务|cancel)$/i;
-// 非引用消息只接受容易识别的候选字段，其他发言留作背景，不消耗模型轮次。
-const possibleField = /@|https?:|\b[a-z0-9-]+(?:\.[a-z0-9-]+)+\b|\d|[一二两三四五六七八九十百]+[天周年月日]|^(?:账号|邮箱|目标|地址|时间|环境|名称|需要|改成|补充|是|用|选|测试|生产|正式|今天|明天|昨天|本周|上周|下周|本月|上月|下月)/i;
-const yes = /^(确认|执行|好的?|同意|可以|加吧|是的?|yes|ok)[。！!]?$/i;
+const cancelRequest = /^(?:(?:算了|麻烦|请|帮我|直接)[，,\s]*)?(?:取消(?:这个|当前|本次|这次|该)?(?:任务|查询|工单)?|停止(?:这个|当前|本次)?(?:任务|查询|执行)|不用查了|不用做了|别查了|cancel)(?:吧|了)?[。！!]?$/i;
+const active = "status IN ('CREATED','QUEUED','RUNNING','WAITING_USER','WAITING_EXTERNAL')";
+const batchDelay = 2000;
 
 export class TaskRouter {
   constructor(
@@ -28,14 +27,32 @@ export class TaskRouter {
   ) {}
 
   receive(m: StoredMessage): void {
-    atomic(this.db, () => {
-      if (!m.revoked && m.senderOpenId) this.route(m);
-      // 第 500 条仍然可以成为答案。先关联，再为未决问题安排一次封窗核对。
-      const pending = this.db.prepare(`SELECT * FROM tasks WHERE chat_id=? AND status='WAITING_USER'
-        AND deadline_seq<=?`).all(m.chatId, m.seq) as unknown as TaskRow[];
-      for (const t of pending) {
-        closeQuestion(this.db, t.id);
-        this.resume(t, 'deadline', '澄清窗口已满。核对窗口内未处理的证据，仍有缺项就结束任务，不再追问。');
+    if (!m.revoked && m.senderOpenId) atomic(this.db, () => this.route(m));
+  }
+
+  // 批次只存消息引用。即使之前一轮仍在运行，后续发言也会留下，等回到等待态再处理。
+  tick(now = Date.now()): void {
+    const db = this.db;
+    atomic(db, () => {
+      const overdue = db.prepare(`SELECT * FROM tasks WHERE
+        (status='WAITING_USER' OR followup_from='WAITING_USER') AND deadline_at<=?`).all(now) as unknown as TaskRow[];
+      for (const t of overdue) {
+        stopTask(db, t, 'deadline');
+        this.inbox.notify(t.agent_id);
+      }
+      const ready = db.prepare(`SELECT * FROM tasks WHERE status IN ('WAITING_USER','WAITING_EXTERNAL')
+        AND stop_reason IS NULL AND id IN
+        (SELECT task_id FROM task_followups WHERE batch IS NULL AND due_at<=?)`).all(now) as unknown as TaskRow[];
+      for (const t of ready) {
+        db.prepare(`DELETE FROM task_followups WHERE task_id=? AND NOT EXISTS
+          (SELECT 1 FROM chat_messages m WHERE m.chat_id=? AND m.message_id=task_followups.message_id
+           AND m.revoked=0 AND m.sender_id=?)`).run(t.id,t.chat_id,t.creator_id);
+        if (!db.prepare('SELECT 1 FROM task_followups WHERE task_id=? AND batch IS NULL AND due_at<=?').get(t.id, now)) continue;
+        db.prepare('UPDATE tasks SET followup_from=status WHERE id=?').run(t.id);
+        this.resume(t,'followup','仅分类本轮新增发言，先用 sa task context 读取 followups。');
+        db.prepare(`UPDATE task_followups SET batch=? WHERE rowid IN (
+          SELECT rowid FROM task_followups WHERE task_id=? AND batch IS NULL ORDER BY seq LIMIT 12
+        )`).run(t.run_id,t.id);
       }
     });
   }
@@ -50,105 +67,80 @@ export class TaskRouter {
     const text = clean(m.text);
     const reply = (msg: string) => enqueueReply(db, m.chatId, m.messageId, msg);
     const refs = [...new Set(text.match(taskRef)?.map(id => id.toUpperCase()))];
-    const linked = this.linked(m, m.parentId);
-    const direct = linked?.task_id;
+    const linked = this.linked(m,m.parentId);
+    const root = linked || refs.length ? undefined : this.linked(m,m.rootId);
+    if (refs.length > 1 || (refs[0] && linked && refs[0] !== linked.task_id)) return;
+    const id = refs[0] ?? linked?.task_id ?? root?.task_id;
     const images = this.imageChats.has(m.chatId) && !!m.imageCount;
-    const source = this.imageChats.has(m.chatId) && (!images || m.parentId) && m.mentionedOpenIds.length && !refs.length
-      ? this.imageSource(m, text) : undefined;
-    // 仅在显式开启的群接收单独 @ 成员。普通同事之间的 @ 不应触发回复或成为候选答案。
-    const singleMention = !m.mentionedBot && this.memberMentionChats.has(m.chatId) &&
-      m.mentionedOpenIds.length > 0;
-    if (singleMention) {
-      if (m.mentionedOpenIds.length !== 1 || (!text && !images && !source) || /^\d{6}$/.test(text)) return;
-      const target = findAgentByOpenId(db, m.mentionedOpenIds[0]!);
-      if (target?.status !== 'active' || !findActiveDeviceByAgent(db, target.id)) return;
-    }
-    // 回复当前问题或带任务号时优先恢复对应任务，不能把一句确认派成新的业务请求。
-    const assigned = (m.mentionedBot || singleMention) && m.mentionedOpenIds.length > 0;
-    if (assigned && !refs.length && !linked?.question_id &&
-        !((direct || singleMention) && (yes.test(text) || cancelRequest.test(text)))) {
-      this.create(m, text, source);
+    const body = text.replace(taskRef,'').trim();
+    const single = !m.mentionedBot && this.memberMentionChats.has(m.chatId) && m.mentionedOpenIds.length === 1;
+    const agent = single ? findAgentByOpenId(db,m.mentionedOpenIds[0]!) : null;
+    const assigned = (m.mentionedBot && m.mentionedOpenIds.length > 0) ||
+      (agent?.status === 'active' && !!findActiveDeviceByAgent(db,agent.id));
+    const t = db.prepare('SELECT * FROM tasks WHERE creator_id=? AND ' + active)
+      .get(m.senderOpenId) as unknown as TaskRow | undefined;
+    const addressed = !!refs.length || !!linked;
+    if (t && t.chat_id !== m.chatId) {
+      if (assigned) reply('你已有进行中的任务，请回到原会话完成或取消后再发起。');
       return;
     }
-    if (refs.length > 1 || (refs[0] && direct && refs[0] !== direct)) {
-      reply('任务号与回复目标不唯一，请直接回复对应问题。');
-      return;
-    }
-    const root = !direct && !refs.length ? this.linked(m, m.rootId) : undefined;
-    let id = refs[0] ?? direct ?? root?.task_id;
-    const body = text.replace(taskRef, '').trim();
-    if (!id) {
-      if (m.mentionedBot) {
-        reply('请同时 @ 要指派的同事，或直接回复正在等待的任务问题。');
-        return;
-      }
-      if ((!body && !images) || m.parentId) return;
-      const waiting = db.prepare(`SELECT * FROM tasks WHERE chat_id=? AND creator_id=?
-        AND status='WAITING_USER' AND deadline_seq>=?`).all(m.chatId, m.senderOpenId, m.seq) as unknown as TaskRow[];
-      if (!waiting.length) return;
-      // 不将裸确认或多任务歧义分配给最近一单。其他成员的讨论只作为可检索背景。
-      if (waiting.length > 1 || yes.test(body) || cancelRequest.test(body)) {
-        if (images || yes.test(body) || cancelRequest.test(body) || possibleField.test(body)) {
-          reply(`请直接回复对应问题或带任务号重新发送。待答任务：${waiting.map(t => t.id).join('、')}`);
+    if (!t) {
+      if (refs.length || linked?.question_id) {
+        const target = id && getTask(db,id);
+        if (target && target.chat_id === m.chatId && target.creator_id === m.senderOpenId && isFinal(target)) {
+          reply('该任务已结束，请重新发起。');
         }
         return;
       }
-      if (!images && !possibleField.test(body)) return;
-      id = waiting[0]!.id;
-    }
-    const t = getTask(db, id);
-    if (!t || t.chat_id !== m.chatId) return;
-    if (isFinal(t)) {
-      if (refs.length || m.mentionedBot) reply('该任务已结束，请重新发起。');
-      return;
-    }
-    if (linked?.question_id && linked.question_id !== t.question_id) {
-      reply('该问题已失效，请回复最新问题。');
-      return;
-    }
-    const explicit = Boolean(refs.length || direct);
-    if (assigned && (m.mentionedOpenIds.length !== 1 || !db.prepare(
-      'SELECT 1 FROM agents WHERE id=? AND feishu_open_id=?',
-    ).get(t.agent_id, m.mentionedOpenIds[0]!))) {
-      reply('被指派人与原任务不一致，请核对后重新回复。');
-      return;
-    }
-    if (cancelRequest.test(body) && explicit && t.creator_id === m.senderOpenId) {
-      this.cancel(t);
-      return;
-    }
-    if (m.seq > t.deadline_seq || (!body && !images)) return;
-    const correcting = explicit && m.senderOpenId === t.creator_id &&
-      /^(更正|修改为|改成|改为|纠正|写错了|补充)[：:，,\s]?/.test(body);
-    if (t.status !== 'WAITING_USER' || correcting) {
-      // 更正消息须有明确关联。旧分析及批准证据同时作废，不能将第二次“确认”当作修订。
-      if (correcting && t.trigger !== 'cancel') {
-        closeQuestion(db, t.id);
-        db.prepare("INSERT INTO task_messages VALUES(?,?, 'correction',?)").run(t.id, m.messageId, m.seq);
-        db.prepare('UPDATE task_questions SET answer_id=NULL WHERE task_id=?').run(t.id);
-        invalidateRun(db, t);
-        this.resume(t,'answer', '发起人补充或更正了请求，旧确认已失效。请核对已执行部分、重新确认参数，禁止重复执行。\n' + body);
+      if (assigned && !cancelRequest.test(body) && !/^(确认|执行|好的?|同意|可以|加吧|是的?|yes|ok)[。！!]?$/i.test(body) && !/^\d{6}$/.test(text)) {
+        const source = this.imageChats.has(m.chatId) && (!images || m.parentId) ? this.imageSource(m,text) : undefined;
+        if (!m.mentionedBot && !text && !images && !source) return;
+        this.create(m,text,source);
+      } else if (m.mentionedBot && !m.mentionedOpenIds.length && !id) {
+        reply('请同时 @ 要指派的同事，或直接回复正在等待的任务问题。');
       }
       return;
     }
-    const q = db.prepare('SELECT * FROM task_questions WHERE id=? AND closed=0')
+    if (m.seq <= t.start_seq || (id && id !== t.id) || (linked?.question_id && linked.question_id !== t.question_id)) return;
+    if (t.stop_reason || t.trigger === 'cancel' || t.trigger === 'deadline') {
+      if (assigned) reply('原任务正在核对停止结果，请等待结束后再发起。');
+      return;
+    }
+    // 明确写给别人的话交给分类轮判断，不能用裸词直接取消或授权。
+    const toAgent = m.mentionedOpenIds.length === 0 || (m.mentionedOpenIds.length === 1 &&
+      !!db.prepare('SELECT 1 FROM agents WHERE id=? AND feishu_open_id=?').get(t.agent_id,m.mentionedOpenIds[0]!));
+    const local = !m.parentId || !!linked;
+    if (toAgent && (local || refs.length) && !m.imageCount && !m.text.includes('@_all') && cancelRequest.test(body)) {
+      stopTask(db,t,'cancel');
+      this.inbox.notify(t.agent_id);
+      return;
+    }
+    if ((t.status === 'WAITING_USER' || t.followup_from === 'WAITING_USER') &&
+        (Date.now() >= t.deadline_at || m.createdAt >= t.deadline_at)) {
+      stopTask(db,t,'deadline');
+      this.inbox.notify(t.agent_id);
+      return;
+    }
+    if (addressed && toAgent && /^(更正|修改为|改成|改为|纠正|写错了|补充)[：:，,\s]?/.test(body)) {
+      db.prepare("INSERT INTO task_messages VALUES(?,?, 'correction',?)").run(t.id,m.messageId,m.seq);
+      this.resetEvidence(t,null,'发起人补充或更正了请求，旧确认已失效。请核对已执行部分、重新确认参数，禁止重复执行。\n' + body);
+      return;
+    }
+    const q = t.question_id && db.prepare('SELECT * FROM task_questions WHERE id=? AND closed=0')
       .get(t.question_id) as unknown as Question | undefined;
-    if (!q) return;
-    if (m.imageCount && (q.confirmation || yes.test(body))) {
-      if (explicit || m.senderOpenId === t.creator_id) reply('图片不能授权操作，请发起人核对参数后直接用文字回复当前确认问题。');
+    if (q && q.confirmation && toAgent && (refs.length || linked?.question_id === q.id)) {
+      if (m.imageCount || !body) return reply('图片不能授权操作，请发起人核对参数后直接用文字回复当前确认问题。');
+      if (t.followup_from) {
+        invalidateRun(db,t);
+        db.prepare('UPDATE task_followups SET batch=NULL WHERE task_id=?').run(t.id);
+      }
+      acceptAnswer(db,t,q,m);
+      this.inbox.notify(t.agent_id);
       return;
     }
-    if (q.confirmation || yes.test(body)) {
-      if (m.senderOpenId !== t.creator_id || (!refs.length && linked?.question_id !== q.id) ||
-          (linked?.question_id && linked.question_id !== q.id)) {
-        if (explicit || yes.test(body)) reply('请由任务发起人直接回复当前问题或带上任务号确认。');
-        return;
-      }
-    }
-    db.prepare('UPDATE task_questions SET closed=1,answer_id=? WHERE id=?').run(m.messageId, q.id);
-    db.prepare("INSERT INTO task_messages VALUES(?,?, 'answer',?)").run(t.id, m.messageId, m.seq);
-    const origin = explicit ? '明确回复' : '候选补充，先判断是否相关，不能作为操作授权';
-    this.resume(t, 'answer', `${origin}（${m.senderOpenId}）\n问题：${q.text}\n消息：${body}${images ? ' [图片，请查看本次答复]' : ''}`);
+    if (!text && !images && !m.mentionedOpenIds.length && !m.mentionedBot && m.messageType === 'text') return;
+    db.prepare('INSERT OR IGNORE INTO task_followups(task_id,message_id,seq,due_at) VALUES(?,?,?,?)')
+      .run(t.id,m.messageId,m.seq,Date.now()+batchDelay);
   }
 
   // 明确引用优先。连续两条消息只在同人、紧邻、短时间、未归入其他任务且明确指图时关联。
@@ -195,8 +187,8 @@ export class TaskRouter {
       agentId: agent.id, feishuChatId: m.chatId, feishuChatType: 'group', feishuThreadId: 'task:' + id,
     });
     db.prepare(`INSERT INTO tasks(id,chat_id,root_message_id,creator_id,agent_id,device_id,conversation_id,
-      status,start_seq,deadline_seq,trigger,updated_at) VALUES(?,?,?,?,?,?,?,'CREATED',?,?,'request',?)`)
-      .run(id,m.chatId,m.messageId,m.senderOpenId,agent.id,device.id,conversation.id,m.seq,m.seq + TASK_WINDOW,nowIso());
+      status,start_seq,deadline_seq,deadline_at,trigger,updated_at) VALUES(?,?,?,?,?,?,?,'CREATED',?,?,?,'request',?)`)
+      .run(id,m.chatId,m.messageId,m.senderOpenId,agent.id,device.id,conversation.id,m.seq,Number.MAX_SAFE_INTEGER,Date.now()+CLARIFICATION_MS,nowIso());
     db.prepare("INSERT INTO task_messages VALUES(?,?, 'request',?)").run(id, m.messageId, m.seq);
     if (source) db.prepare("INSERT INTO task_messages VALUES(?,?, 'attachment',?)").run(id, source.messageId, source.seq);
     this.resume(getTask(db, id)!, 'request', hasImage
@@ -205,32 +197,36 @@ export class TaskRouter {
     enqueueReply(db, m.chatId, m.messageId, `［${id}］已收到，将在这里回复。`, id);
   }
 
-  private cancel(t: TaskRow): void {
-    if (t.trigger === 'cancel') return;
-    invalidateRun(this.db, t);
-    closeQuestion(this.db, t.id);
-    if (t.wait_id || t.status === 'RUNNING') {
-      this.resume(t, 'cancel', '发起人要求取消。禁止新操作，先核实已执行部分和是否已停止，再报告结果。');
-    } else {
-      finishTask(this.db, t, 'CANCELLED', '已取消任务。');
-    }
+  private resetEvidence(t: TaskRow, messageId: string | null, prompt: string): void {
+    this.db.prepare(`UPDATE task_questions SET previous_answer_id=answer_id,answer_id=NULL,closed=1
+      WHERE task_id=?`).run(t.id);
+    this.db.prepare('UPDATE tasks SET followup_from=NULL,invalidated_message_id=? WHERE id=?').run(messageId,t.id);
+    this.db.prepare('UPDATE task_followups SET batch=NULL WHERE task_id=?').run(t.id);
+    invalidateRun(this.db,t);
+    this.resume(t,'answer',prompt);
   }
 
   invalidate(m: StoredMessage): void {
     atomic(this.db, () => {
+      const removed = this.db.prepare(`DELETE FROM task_followups WHERE message_id=?
+        AND task_id IN (SELECT id FROM tasks WHERE chat_id=?) RETURNING task_id,batch`).all(m.messageId,m.chatId);
+      // 同批其他发言不能替代已撤回的取消或补充。旧分类只能静默退出，剩余消息重新判断。
+      for (const row of removed) {
+        if (row.batch) this.db.prepare('UPDATE task_followups SET batch=NULL WHERE task_id=? AND batch=?')
+          .run(row.task_id!,row.batch);
+      }
       const rows = this.db.prepare(`SELECT t.* FROM tasks t JOIN task_messages l ON l.task_id=t.id
-        WHERE l.message_id=? AND t.chat_id=?`).all(m.messageId, m.chatId) as unknown as TaskRow[];
+        WHERE l.message_id=? AND t.chat_id=? AND (l.kind<>'answer' OR EXISTS
+        (SELECT 1 FROM task_questions q WHERE q.task_id=t.id AND q.answer_id=l.message_id))`)
+        .all(m.messageId, m.chatId) as unknown as TaskRow[];
       for (const t of rows) {
-        if (isFinal(t) || t.trigger === 'cancel') continue;
+        if (isFinal(t) || t.stop_reason || t.trigger === 'cancel') continue;
         if (m.messageId === t.root_message_id && m.revoked) {
-          this.cancel(t);
+          stopTask(this.db,t,'cancel');
+          this.inbox.notify(t.agent_id);
           continue;
         }
-        // 已有确认不再有效。旧版本的运行不得继续提交结果。
-        this.db.prepare('UPDATE task_questions SET answer_id=NULL,closed=1 WHERE task_id=?').run(t.id);
-        closeQuestion(this.db, t.id);
-        invalidateRun(this.db, t);
-        this.resume(t, 'answer', '已有证据更正或失效，旧确认作废。重新核对任务及已执行部分，不得重复执行。');
+        this.resetEvidence(t,m.messageId,'已有证据更正或失效，旧确认作废。重新核对任务及已执行部分，不得重复执行。');
       }
     });
   }

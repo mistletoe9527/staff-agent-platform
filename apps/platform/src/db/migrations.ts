@@ -1,5 +1,5 @@
 import { CHAT_STREAM_V7_SQL, CHAT_IMAGE_SQL } from '../feishu/stream.js';
-import { TASK_SQL } from './task-schema.js';
+import { TASK_SQL, SINGLE_TASK_SQL } from './task-schema.js';
 import type { Db } from './client.js';
 
 /**
@@ -238,6 +238,7 @@ CREATE INDEX idx_skill_downloads_version ON skill_downloads (version_id, created
   },
   { version: 7, name: 'group-task-protocol', sql: CHAT_STREAM_V7_SQL + '\n' + TASK_SQL },
   { version: 8, name: 'task-image-references', sql: CHAT_IMAGE_SQL },
+  { version: 9, name: 'single-active-task-followups', sql: SINGLE_TASK_SQL },
 ];
 
 /**

@@ -1,6 +1,7 @@
 import { z } from 'zod';
 
 export const TASK_WINDOW = 500;
+export const CLARIFICATION_MS = 10 * 60 * 1000;
 export const TaskStatusSchema = z.enum([
   'CREATED', 'QUEUED', 'RUNNING', 'WAITING_USER', 'WAITING_EXTERNAL',
   'COMPLETED', 'REJECTED', 'EXPIRED', 'FAILED', 'CANCELLED',
@@ -10,9 +11,10 @@ const key = z.string().min(1).max(128).regex(/^[a-zA-Z0-9_.:-]+$/);
 const seq = z.number().int().safe().nonnegative();
 
 export const TaskAssignmentSchema = z.object({
-  id: key, version: seq, trigger: z.enum(['request', 'answer', 'external', 'deadline', 'cancel']),
+  id: key, version: seq, trigger: z.enum(['request', 'answer', 'external', 'deadline', 'cancel', 'followup']),
   creatorId: z.string(), chatId: z.string(), rootMessageId: z.string(),
   startSeq: seq, deadlineSeq: seq, questionId: key.optional(), waitId: key.optional(),
+  deadlineAt: seq.max(8_640_000_000_000_000).optional(), invalidatedMessageId: key.optional(),
   hasImages: z.boolean().optional(),
 });
 export type TaskAssignment = z.infer<typeof TaskAssignmentSchema>;
@@ -48,6 +50,8 @@ export const TaskActionSchema = z.discriminatedUnion('action', [
     text: z.string().trim().min(1).max(3500), confirmation: z.boolean().optional(),
   }).strict(),
   z.object({ action: z.literal('suspend'), ...write, waitId: key }).strict(),
+  z.object({ action: z.enum(['ignore', 'busy', 'cancel']), ...write }).strict(),
+  z.object({ action: z.literal('accept'), ...write, messageId: key }).strict(),
   z.object({ action: z.literal('waiting'), waitId: key }).strict(),
   z.object({ action: z.literal('wake'), requestId: key, waitId: key }).strict(),
 ]);

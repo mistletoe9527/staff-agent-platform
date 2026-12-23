@@ -2,7 +2,9 @@
 
 ## 启用
 
-新版网关在轮询时声明 `taskProtocol=1`。配置文件 `~/.staff-agent/config.json` 中的 `taskCapacity` 可设为 1 到 8 的整数，默认 2。若设置了 `STAFF_AGENT_HOME`，配置和待唤醒队列放在该目录中。不同任务可同时运行，同一任务的各轮在本机串行。等待群答复或外部结果时会释放运行名额。
+升级时先在旧平台收尾同一人的多张在途单，备份数据库，再升级和重启 Bridge，最后升级平台。可用 `sa task --help` 核对本机已有下方四个分类命令。
+
+新版网关在轮询时声明 `taskProtocol=1` 和 `taskFollowups=true`。后者表示支持后续消息分类，旧平台会忽略该字段。配置文件 `~/.staff-agent/config.json` 中的 `taskCapacity` 可设为 1 到 8 的整数，默认 2。若设置了 `STAFF_AGENT_HOME`，配置和待唤醒队列放在该目录中。同一发起人只允许一个未结束的群任务，不同发起人可并行。同一任务的各轮在本机串行，等待群答复或外部结果时会释放运行名额。
 
 群任务默认使用本机主工作区。可在本地配置文件设置 `taskCwd` 为已存在的绝对目录，重启后仍生效，不影响私聊。非空的环境变量优先。可给网关进程设置 `STAFF_AGENT_TASK_CWD` 指向独立的主 Agent 目录。非空时必须为已存在的绝对目录，否则本轮失败，不会转去其他工作区。将职责边界、授权条件、转派方式和拒绝话术写入该目录的运行时说明。群任务不会展开其他工作区清单，也不会执行 `#列表` 或 `#名字` 快捷操作。旧协议保持原有路由。
 
@@ -10,11 +12,25 @@
 
 ## 运行时调用
 
-`SA_TASK_ID` 标识本任务，`SA_TASK_VERSION` 标识当前版本，`SA_TASK_TRIGGER` 为 `request`、`answer`、`external`、`deadline` 或 `cancel`。当前关联问题和等待轮次分别见 `SA_TASK_QUESTION_ID`、`SA_TASK_WAIT_ID`，没有关联时为空。租约相关命令只能在本轮调用，省略任务号即使用当前任务。输出为 JSON，失败时退出码非零。
+`SA_TASK_ID` 标识本任务，`SA_TASK_VERSION` 标识当前版本，`SA_TASK_TRIGGER` 为 `request`、`followup`、`answer`、`external`、`deadline` 或 `cancel`。当前关联问题和等待轮次分别见 `SA_TASK_QUESTION_ID`、`SA_TASK_WAIT_ID`，没有关联时为空。租约相关命令只能在本轮调用，省略任务号即使用当前任务。输出为 JSON，失败时退出码非零。
+
+### 后续消息分类
+
+`followup` 只处理同一发起人在原群发出的新消息。首条候选消息等待约 2 秒，每批最多 12 条。请先读 `sa task context`，对照原任务和当前问题判断 `followups` 中的候选消息。本轮独立运行，不续用或替换业务会话。Pi 使用 `--no-session`。本轮不能发起新业务、调用适配器或报告业务执行结果。
+
+| 用户意图 | 分类动作 |
+| --- | --- |
+| 明确要求取消当前任务 | `sa task cancel`，无需再次确认。外部操作另行核实停止结果 |
+| 回答当前普通问题，含单字母选项 | `sa task accept --message-id om_example`，绑定一条原消息后由 `answer` 轮处理。不能替代授权确认 |
+| 尝试发起新任务 | `sa task busy`，提示先结束当前任务 |
+| 询问进度 | 按已知事实调用 `sa task progress --text '正在等待结果'`，再调用 `sa task ignore` |
+| 闲聊、对其他人的回复或无关发言 | `sa task ignore`，保持原等待状态，不发消息 |
+
+### 常规任务轮次
 
 1. 先按职责判断原始请求。范围外用 `sa task reject --text '此事项超出我的职责'`，沿用本地拒绝话术。
 2. 范围内先查本任务，再按需检索群消息。用任务号、发起人、原始消息和问题回复关联判断证据。群聊背景只作为参考，不能用其他请求的参数或授权。工具调用前重新核对本轮仍有效。
-3. 只询问缺失项目。第 500 条后续群消息仍在澄清窗口内，之后的消息不再作为补充证据。遇到 `deadline` 先核对窗口内答复，仍缺必要信息时结束任务。已开始的外部操作要先核验影响。
+3. 只询问缺失项目。`task.deadlineAt` 是从任务创建起算 10 分钟的澄清截止时间，单位为 Unix 毫秒。补充消息不延长截止时间。截止时间仅约束需求澄清，正常执行和等待外部审批可继续。遇到 `deadline` 停止追问，已开始的外部操作要先核验影响。旧平台未提供 `deadlineAt` 时沿用 `deadlineSeq`。
 4. 信息充分且已获授权时执行或转派。所有发往群里的文本均需脱敏。只传用户关心的结论或问题。
 
 ```sh
@@ -35,7 +51,7 @@ sa task progress --text '正在核对本周数据'
 | 命令 | 用途 |
 | --- | --- |
 | `sa task ask --text '请说明统计周期'` | 在原群提问，等待关联回答 |
-| `sa task ask --confirmation --text '请确认仅更新测试环境'` | 要求明确确认 |
+| `sa task ask --confirmation --text '请确认仅更新测试环境'` | 要求发起人直接回复该问题或带任务号用文字确认 |
 | `sa task suspend --wait-id "$WAIT"` | 登记外部等待，释放本轮 |
 | `sa task complete --text '周报已更新'` | 完成 |
 | `sa task reject --text '当前职责不支持该事项'` | 拒绝 |
@@ -58,6 +74,8 @@ sa task wake "$TASK" --wait-id "$WAIT" --request-id "$EVENT"
 ```
 
 写操作可以指定 `--request-id`，唤醒必须指定。相同任务内每个不同写请求均需独立标识，重复请求应保持参数一致。`WAIT` 和 `EVENT` 只接受 1 到 128 个英文字母、数字、点、下划线、冒号或连字符。
+
+`waiting=false` 且 `followup=true` 表示主 Agent 正在分类后续消息。保留现有等待记录，暂停操作，稍后重新检查。此时唤醒会返回 `WAIT_NOT_REGISTERED`，由本机用原事件标识重试。
 
 `wake` 先在网关数据目录下的 `wake/` 写入任务、等待和事件标识。网络中断、服务端暂时不可用、限流或等待尚未登记时，`{"ok":true,"queued":true}` 表示已保存待投递事件。网关启动及运行期间每 10 秒检查队列，按平台和本机 Agent 隔离重放。已关闭或已消费的等待返回 `STALE_WAIT` 时停止重试。监听进程应保存业务侧处理记录，直至核实恢复状态。
 

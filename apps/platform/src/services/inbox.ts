@@ -69,6 +69,7 @@ export class Inbox {
     leaseMs: number;
     holdMs: number;
     taskCapacity?: number;
+    taskFollowups?: boolean;
   }): Promise<Run | null> {
     const deadline = Date.now() + input.holdMs;
     for (;;) {
@@ -77,6 +78,7 @@ export class Inbox {
         deviceId: input.deviceId,
         leaseMs: input.leaseMs,
         taskCapacity: input.taskCapacity,
+        taskFollowups: input.taskFollowups,
       }));
       if (run) return run;
       const remaining = deadline - Date.now();

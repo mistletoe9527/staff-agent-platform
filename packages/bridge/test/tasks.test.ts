@@ -6,10 +6,11 @@ import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { promisify } from 'node:util';
 import type { TaskAction, RunAssignment, RunReportRequest, TaskAssignment } from '@staff-agent/shared';
+import { CLARIFICATION_MS, PollRequestSchema, TaskAssignmentSchema } from '@staff-agent/shared';
 import { PlatformApi, PlatformError } from '../src/api.js';
 import { ConfigHandle, type BridgeConfig } from '../src/config.js';
 import { Runner } from '../src/runner.js';
-import { openTaskChannel, sendTaskAction } from '../src/task-channel.js';
+import { openTaskChannel, sendTaskAction, taskInstructions } from '../src/task-channel.js';
 import { WakeOutbox } from '../src/task-wakes.js';
 
 const task: TaskAssignment = {
@@ -20,6 +21,60 @@ const run: RunAssignment = {
   runId: 'r-1', leaseId: 'lease-1', conversationId: 'conv1', prompt: '示例',
   task, createdAt: new Date().toISOString(), sessionRef: null, cwd: null, timeoutSec: 10,
 };
+
+test('新轮询兼容原协议，澄清截止时间优先于旧的消息数限制', () => {
+  const poll = { taskProtocol: 1, state: 'idle', activeRuns: 0 };
+  assert.deepEqual(PollRequestSchema.parse(poll), poll);
+  assert.equal(PollRequestSchema.parse({ ...poll, taskFollowups: true }).taskFollowups, true);
+  assert.equal(CLARIFICATION_MS, 600_000);
+  const next = TaskAssignmentSchema.parse({ ...task, trigger: 'followup', deadlineAt: CLARIFICATION_MS });
+  const prompt = taskInstructions(next, '任意群消息');
+  assert.match(prompt, /1970-01-01T00:10:00.000Z/);
+  assert.match(prompt, /sa task accept --message-id/);
+  assert.doesNotMatch(prompt, /513|任意群消息|sa task suspend/);
+  assert.match(taskInstructions(TaskAssignmentSchema.parse(task), '示例'), /截止序号 513/);
+});
+
+test('分类命令通过真实 CLI 发送，进度不结束本轮，选择后不泄露会话或追加动作', async () => {
+  for (const action of ['accept', 'busy', 'ignore', 'cancel']) {
+    const calls: TaskAction[] = [];
+    const next: TaskAssignment = { ...task, trigger: 'followup', questionId: 'q1' };
+    const proxy = await openTaskChannel({
+      async taskAction(_id, body) {
+        calls.push(body);
+        return { ok: true };
+      },
+    }, { ...run, sessionRef: 'original', task: next }, next, new AbortController().signal);
+    try {
+      const call = (...args: string[]) => promisify(execFile)('sa', ['task', ...args], {
+        env: { ...process.env, ...proxy.env, PATH: proxy.env.SA_TASK_BIN + delimiter + process.env.PATH },
+        shell: process.platform === 'win32',
+      });
+      const send = (op: string) => sendTaskAction(proxy.env.SA_TASK_SOCKET, { taskId: task.id, action: op });
+      proxy.setSession('irrelevant');
+      assert.equal((await send('complete')).code, 'WRONG_TURN');
+      assert.equal((await send('cancelled')).code, 'WRONG_TURN');
+      if (action === 'accept') {
+        await assert.rejects(call('accept'), (e: { stdout: string }) => JSON.parse(e.stdout).code === 'INVALID_INPUT');
+        assert.equal((await send('accept')).code, 'INVALID_INPUT');
+      }
+      if (action === 'ignore') {
+        await call('progress', '--text', '仍在等待');
+        assert.equal(calls[0]?.action, 'progress');
+      }
+      assert.equal(proxy.handled, false);
+      await call(action, '--request-id', 'choose', ...(action === 'accept' ? ['--message-id', 'om_1'] : []));
+      assert.equal(proxy.finished, true);
+      assert.deepEqual(calls.at(-1), {
+        action, version: task.version, runId: run.runId, leaseId: run.leaseId, requestId: 'choose',
+        sessionRef: null, ...(action === 'accept' ? { messageId: 'om_1' } : {}),
+      });
+      assert.equal((await send('ignore')).code, 'RUN_CLOSED');
+    } finally {
+      proxy.close();
+    }
+  }
+});
 
 test('本机 CLI 使用当前轮次，查询、进度和提问共用本轮租约，不能串单', async t => {
   const calls: TaskAction[] = [];
@@ -43,6 +98,7 @@ test('本机 CLI 使用当前轮次，查询、进度和提问共用本轮租约
   assert.equal((await call('messages', '--limit', '50', '--before', '13')).action, 'messages');
   assert.equal((await call('search', '--keyword', '会员', '--sender-id', 'bob')).action, 'search');
   assert.equal((await call('context')).action, 'context');
+  assert.equal((await sendTaskAction(proxy.env.SA_TASK_SOCKET, { taskId: task.id, action: 'cancel' })).code, 'WRONG_TURN');
   assert.equal((await call('progress', '--text', '已收到')).action, 'progress');
   assert.equal((await sendTaskAction(proxy.env.SA_TASK_SOCKET, { taskId: 'other', action: 'context' })).code, 'TASK_MISMATCH');
   assert.equal(proxy.handled, false);
@@ -121,6 +177,10 @@ assert.ok(prompt.includes('群任务协议'));
 assert.ok(prompt.includes('513'));
 assert.ok(!prompt.includes('INTERNAL_WORKSPACE'));
 assert.equal(fs.realpathSync(process.cwd()), fs.realpathSync(process.env.STAFF_AGENT_TASK_CWD));
+if (process.env.SA_TASK_TRIGGER === 'followup') {
+  assert.ok(!process.argv.includes('original-session'));
+  assert.ok(prompt.includes('sa task ignore'));
+}
 send({type:'thread.started',thread_id:'session-'+id});
 send({type:'item.completed',item:{type:'command_execution',command:'PRIVATE_SENTINEL', aggregated_output:'PRIVATE_SENTINEL'}});
 setTimeout(() => {
@@ -180,12 +240,18 @@ setTimeout(() => {
   assert.equal(reports[0]?.sessionRef, 'session-t-2');
   assert.equal(reports[0]?.result, '已完成');
   assert.equal(steps.length, 0);
+  // 即使分类运行时忘记调用终结命令，也不能将闲聊或临时会话上报为原任务的结果。
+  await runner.execute({ ...run, runId: 'classify', sessionRef: 'original-session',
+    task: { ...task, id: 't-4', trigger: 'followup' } });
+  assert.equal(reports[2]?.status, 'succeeded');
+  assert.equal(reports[2]?.result, undefined);
+  assert.equal(reports[2]?.sessionRef, null);
   process.env.STAFF_AGENT_TASK_CWD = 'relative-path';
   await runner.execute({ ...run, runId: 'r-5' });
   process.env.STAFF_AGENT_TASK_CWD = join(home, 'missing');
   await runner.execute({ ...run, runId: 'r-6' });
-  assert.equal(reports.length, 4);
-  assert.ok(reports.slice(2).every(result => result.status === 'failed' && !result.sessionRef));
+  assert.equal(reports.length, 5);
+  assert.ok(reports.slice(3).every(result => result.status === 'failed' && !result.sessionRef));
   assert.equal(existsSync(join(home, 'missing')), false);
   assert.doesNotMatch(JSON.stringify([steps, reports]), /PRIVATE_SENTINEL|INTERNAL_WORKSPACE/);
 });

@@ -182,7 +182,7 @@ export function registerAdminRoutes(app: FastifyInstance, deps: AdminRouteDeps):
         (SELECT count(*) FROM task_outbox o WHERE o.chat_id=c.chat_id AND o.delivered_at IS NULL) AS pendingReplies
         FROM chat_cursors c WHERE enabled_at<>0`).all(),
       items: db.prepare(`SELECT id, agent_id AS agentId, chat_id AS chatId, status, version, run_id AS runId,
-        start_seq AS startSeq, deadline_seq AS deadlineSeq, updated_at AS updatedAt
+        start_seq AS startSeq, deadline_seq AS deadlineSeq, deadline_at AS deadlineAt, updated_at AS updatedAt
         FROM tasks ORDER BY updated_at DESC LIMIT 100`).all(),
     };
   });

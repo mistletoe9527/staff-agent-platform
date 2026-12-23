@@ -248,6 +248,7 @@ export function registerBridgeRoutes(app: FastifyInstance, deps: BridgeRouteDeps
       deviceId: device.id,
       leaseMs: config.RUN_LEASE_MS,
       holdMs: config.POLL_HOLD_MS,
+      taskFollowups: parsed.data.taskFollowups,
       taskCapacity: parsed.data.taskProtocol === 1 && parsed.data.activeRuns < (parsed.data.taskCapacity ?? 1)
         ? (parsed.data.taskCapacity ?? 1) : 0,
     });

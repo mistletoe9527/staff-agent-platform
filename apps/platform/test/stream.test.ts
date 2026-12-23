@@ -177,7 +177,10 @@ test('执行前按任务校验当前批准，网络失败不误撤回，真实�
   const client: FeishuPort = f.client;
   const task = f.start('A', '等待异步操作');
   await f.action((await f.poll())!, 'ask', { text: '目标？' });
-  f.emit('A', task.id + ' 目标一');
+  const message=f.emit('A', task.id + ' 目标一');
+  const classify=(await f.poll())!;
+  assert.equal(classify.task?.trigger,'followup');
+  await f.action(classify,'accept',{messageId:message.messageId});
   await f.action((await f.poll())!, 'ask', { text: '请确认', confirmation: true });
   const answer = f.emit('A', task.id + ' 确认');
   await f.action((await f.poll())!, 'suspend', { waitId: 'w' });
@@ -193,6 +196,36 @@ test('执行前按任务校验当前批准，网络失败不误撤回，真实�
   assert.equal(await check(), false);
   assert.equal(getMessage(f.db, 'chat', answer.messageId), null);
   assert.equal((await f.poll())!.task?.trigger, 'answer');
+});
+
+test('只读选项 A 不按授权复核，历史仅标记更新时继续原单，真实改动使旧答复失效', async t => {
+  const f = await platform();
+  t.after(async () => { await f.app.close(); f.db.close(); });
+  const task = f.start('A','查询登录记录');
+  await f.action((await f.poll())!,'ask',{text:'统计哪个时间范围？A. 今天 B. 昨天'});
+  const answer = f.emit('A','A');
+  const classify = (await f.poll())!;
+  assert.equal(classify.task?.trigger,'followup');
+  await f.action(classify,'accept',{messageId:answer.messageId});
+  const turn = (await f.poll())!;
+  assert.equal(turn.task?.trigger,'answer');
+  await f.action(turn,'suspend',{waitId:'query'});
+  const check=async()=> (await f.post('tasks/'+task.id+'/action',{action:'waiting',waitId:'query'})).waiting;
+  const updated = {...answer, edited:true, updatedAt:answer.createdAt! + 200};
+  let reads=0;
+  f.client.getHistoryMessage=async()=>{ reads++; return updated; };
+  assert.equal(await check(),true);
+  assert.equal(reads,0);
+  f.stream.accept(updated);
+  assert.equal(await check(),true);
+  assert.equal(await f.poll(),null);
+  f.stream.accept({...updated,text:'B'});
+  assert.equal(await check(),false);
+  const invalidated=(await f.poll())!;
+  assert.equal(invalidated.task?.trigger,'answer');
+  const ctx=await f.action(invalidated,'context');
+  assert.equal(ctx.task.invalidatedMessageId,answer.messageId);
+  assert.equal(ctx.questions[0].answer,undefined);
 });
 
 test('撤回先到、重复撤回、编辑和绑定码只占原序号，正文不再可读，保留清理不等于撤回', async () => {
