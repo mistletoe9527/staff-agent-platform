@@ -41,11 +41,22 @@ async function fixture(t: TestContext, enabled = true) {
     return png;
   };
   const run = async () => { const r = await f.poll(); assert.ok(r?.task); return r; };
+  const accept = async (messageId: string) => {
+    const classify = await run();
+    assert.equal(classify.task?.trigger,'followup');
+    const ctx = await f.action(classify,'context');
+    assert.equal(ctx.followups[0].messageId,messageId);
+    assert.equal(ctx.followups[0].imageCount,1);
+    await f.action(classify,'accept',{messageId});
+    const answer = await run();
+    assert.equal(answer.task?.trigger,'answer');
+    return answer;
+  };
   const read = (r: RunAssignment, messageId: string, index=1, status=200, fields={}, token:string=f.token) => {
     const input = { runId:r.runId, leaseId:r.leaseId, version:r.task!.version, messageId, index, nonce:randomUUID(), ...fields };
     return f.post('tasks/'+r.task!.id+'/image',input,status,token).then(result => ({ input, result }));
   };
-  return { ...f, emit, install, run, read, reads, messages };
+  return { ...f, emit, install, run, read, reads, messages, accept };
 }
 
 test('飞书单图、图文及补拉保留图片顺序，不接受 URL、非法 key 或非图片节点', () => {
@@ -168,29 +179,31 @@ test('双 @ 图文中多张图片只取指定一张，换图或撤回后旧运�
   assert.equal(getTask(f.db,run.task!.id)?.status,'CANCELLED');
 });
 
-test('多个待答任务不猜图片去向，引用提问后只唤醒对应任务，图片不充当确认', async t => {
+test('不同人的图片不能串单，引用提问后只唤醒自己的任务，图片不充当确认', async t => {
   const f=await fixture(t);
   f.install();
-  const a=f.start('alice','第一单'), b=f.start('alice','第二单');
+  const a=f.start('alice','第一单'), b=f.start('bob','第二单');
   await f.action(await f.run(),'ask',{text:'提供图片 A'});
   await f.action(await f.run(),'ask',{text:'提供图片 B'});
   await f.outbox.drain();await f.outbox.drain();
   const parentId=f.sent.find(s=>s.text.includes('图片 B'))!.id;
-  f.emit('alice','',image);
+  const unrelated=f.emit('carl','',{...image,parentId});
+  assert.equal(await f.poll(),null);
   assert.equal(getTask(f.db,a.id)?.status,'WAITING_USER');
   assert.equal(getTask(f.db,b.id)?.status,'WAITING_USER');
-  const answer=f.emit('alice','',{...image,parentId});
-  const br=await f.run();
+  const answer=f.emit('bob','',{...image,parentId});
+  const br=await f.accept(answer.messageId);
   assert.equal(br.task?.id,b.id);
   assert.equal((await f.action(br,'context')).questions[0].answer.imageCount,1);
+  await f.read(br,unrelated.messageId,1,404);
   await f.read(br,answer.messageId);
   await f.action(br,'ask',{text:'核对参数 B',confirmation:true});
   await f.outbox.drain();await f.outbox.drain();
   const q=f.sent.find(s=>s.text.includes('核对参数 B'))!.id;
-  f.emit('alice','',{...image,parentId:q});
-  f.emit('alice','确认',{...image,messageType:'post',parentId:q});
+  f.emit('bob','',{...image,parentId:q});
+  f.emit('bob','确认',{...image,messageType:'post',parentId:q});
   assert.equal(getTask(f.db,b.id)?.status,'WAITING_USER');
-  f.emit('alice','确认',{parentId:q});
+  f.emit('bob','确认',{parentId:q});
   const approved=await f.run();
   assert.equal(approved.task?.id,b.id);
   assert.equal(getTask(f.db,a.id)?.status,'WAITING_USER');
@@ -217,7 +230,7 @@ test('内容相同的元数据更新不重复提问，真正编辑和已编辑�
   f.stream.accept(updated(m));
   assert.equal(getTask(f.db,run.task!.id)?.status,'WAITING_USER');
   const answer=f.emit('alice','',image);
-  const second=await f.run();
+  const second=await f.accept(answer.messageId);
   await f.action(second,'ask',{text:'核对确认',confirmation:true});
   f.stream.accept(updated(answer));
   assert.equal(getTask(f.db,run.task!.id)?.status,'WAITING_USER');
@@ -228,33 +241,33 @@ test('内容相同的元数据更新不重复提问，真正编辑和已编辑�
   assert.equal(getMessage(f.db,'chat',confirm.messageId),null);
 });
 
-test('第 500 条图片仍能补充，过期清理后不再提供图片或摘要',async t=>{
+test('超过五百条群消息仍能补图，过期清理后不再提供图片或摘要',async t=>{
   const f=await fixture(t);
   f.install();
   const task=f.start('alice','核对权益');
   await f.action(await f.run(),'ask',{text:'请补图'});
-  for(let i=1;i<500;i++) f.emit('bob','普通消息');
+  for(let i=0;i<510;i++) f.emit('bob','普通消息');
   const answer=f.emit('alice','',{...image,parentId:task.root_message_id});
-  const run=await f.run();
-  assert.equal(run.task?.trigger,'answer');
+  const run=await f.accept(answer.messageId);
   await f.read(run,answer.messageId);
   f.stream.purge(Date.now()+8*86_400_000);
   await f.read(run,answer.messageId,1,404);
   assert.equal(f.db.prepare('select image_digest from chat_messages where message_id=?').get(answer.messageId)?.image_digest,null);
 });
 
-test('第 501 条图片不能唤醒旧单或附到旧上下文',async t=>{
+test('澄清超时后迟到的图片不能唤醒旧单或附到新任务',async t=>{
   const f=await fixture(t);
   const a=f.start('alice','待补图');
-  await f.action(await f.run(),'ask',{text:'请补图'});
-  for(let i=0;i<500;i++) f.emit('bob','其他发言');
-  const late=f.emit('alice','',{...image,parentId:a.root_message_id});
-  const deadline=await f.run();
-  assert.equal(deadline.task?.trigger,'deadline');
-  assert.equal(deadline.task?.hasImages,undefined);
-  await f.read(deadline,late.messageId,1,404);
-  await f.action(deadline,'expire',{text:'无法确认账号'});
+  const request=await f.run();
+  await f.action(request,'ask',{text:'请补图'});
+  f.tick(request.task!.deadlineAt!+1);
   assert.equal(getTask(f.db,a.id)?.status,'EXPIRED');
+  const late=f.emit('alice','',{...image,parentId:a.root_message_id});
+  assert.equal(await f.poll(),null);
+  f.start('alice','另一个任务');
+  const next=await f.run();
+  assert.equal(next.task?.hasImages,undefined);
+  await f.read(next,late.messageId,1,404);
 });
 
 test('图片读取失败不泄露上游错误，仍允许文字澄清，停用时拒读',async t=>{

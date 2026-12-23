@@ -187,12 +187,14 @@ export class Runner {
           stopAfterAction = setTimeout(() => controller.abort(), 3_000).unref();
         });
       }
+      // 分类可能读到发起人的无关对话。单独运行，避免把闲聊带入之后的业务会话。
+      const classifying = run.task?.trigger === 'followup';
       const outcome = await adapter.run({
         taskEnv: channel?.env,
         onSession: channel?.setSession,
         prompt,
         cwd,
-        sessionRef: run.sessionRef,
+        sessionRef: classifying ? null : run.sessionRef,
         timeoutMs: run.timeoutSec * 1000,
         signal: controller.signal,
         onStep,
@@ -206,12 +208,12 @@ export class Runner {
       await this.api.report(run.runId, {
         leaseId: run.leaseId,
         status,
-        result: run.task && status !== 'succeeded' ? undefined : outcome.result.slice(0, 60_000),
+        result: classifying || (run.task && status !== 'succeeded') ? undefined : outcome.result.slice(0, 60_000),
         error: status === 'succeeded' ? undefined : run.task ? '本机运行失败，请检查本地运行时' : outcome.error?.slice(0, 4_000),
         durationMs: Date.now() - startedAt,
         inputTokens: outcome.inputTokens,
         outputTokens: outcome.outputTokens,
-        sessionRef: outcome.sessionRef || null,
+        sessionRef: classifying ? null : outcome.sessionRef || null,
         cwd: run.task ? undefined : cwd,
       });
       log('info', '任务结束', {

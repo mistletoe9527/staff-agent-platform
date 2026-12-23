@@ -63,6 +63,8 @@ async function main(): Promise<void> {
   });
   const notifyTimer = setInterval(() => {
     if (!config.feishuReady) return;
+    try { taskRouter.tick(); }
+    catch (error) { logger.error({ error }, '澄清计时与消息调度暂不可用'); }
     void outbox.drain().catch(() => logger.error({}, '群任务通知队列暂不可用'));
   }, 500);
   notifyTimer.unref();

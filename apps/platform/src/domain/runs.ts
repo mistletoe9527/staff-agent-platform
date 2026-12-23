@@ -175,7 +175,7 @@ export function countQueuedRuns(db: Db, agentId: string): number {
  */
 export function claimNextRun(
   db: Db,
-  input: { agentIds: string[]; deviceId: string; leaseMs: number; taskCapacity?: number },
+  input: { agentIds: string[]; deviceId: string; leaseMs: number; taskCapacity?: number; taskFollowups?: boolean },
 ): Run | null {
   if (input.agentIds.length === 0) return null;
   const placeholders = input.agentIds.map(() => '?').join(', ');
@@ -192,12 +192,13 @@ export function claimNextRun(
            (r.task_id IS NOT NULL AND EXISTS (
              SELECT 1 FROM tasks t JOIN chat_cursors c ON c.chat_id=t.chat_id
              WHERE t.id=r.task_id AND t.device_id=? AND t.status='QUEUED' AND t.run_id=r.id AND c.synced=1
+               AND (t.trigger<>'followup' OR ?=1)
            ) AND (SELECT count(*) FROM runs x WHERE x.agent_id=r.agent_id AND x.status='running'
              AND x.task_id IS NOT NULL) < ?)
          )
        ORDER BY r.created_at ASC, r.rowid ASC LIMIT 1`,
     )
-    .get(...input.agentIds, input.deviceId, input.deviceId, input.taskCapacity ?? 0) as unknown as RunRow | undefined;
+    .get(...input.agentIds, input.deviceId, input.deviceId, Number(!!input.taskFollowups), input.taskCapacity ?? 0) as unknown as RunRow | undefined;
   if (!candidate) return null;
   const leaseId = newToken(16);
   const now = nowIso();

@@ -1,5 +1,6 @@
 import test, { type TestContext } from 'node:test';
 import { strict as assert } from 'node:assert';
+import { CLARIFICATION_MS } from '@staff-agent/shared';
 import { setup } from './fixture.js';
 import { getTask } from '../src/domain/tasks.js';
 import { currentSeq } from '../src/feishu/stream.js';
@@ -16,12 +17,25 @@ async function fixture(t: TestContext) {
     assert.ok(run?.task);
     return run;
   };
-  return { ...f, state, next };
+  const accept = async (messageId: string) => {
+    const classify = await next();
+    assert.equal(classify.task?.trigger, 'followup');
+    const context = await f.action(classify,'context');
+    assert.ok(context.followups.some((m: { messageId: string }) => m.messageId === messageId));
+    await f.action(classify,'accept',{messageId});
+    const answer = await next();
+    assert.equal(answer.task?.trigger, 'answer');
+    assert.equal(answer.task?.id, classify.task?.id);
+    return answer;
+  };
+  return { ...f, state, next, accept };
 }
 
 test('多人并行、同文不同单、旧设备不能领取新版任务，答复引用原消息', async t => {
-  const { db,emit,start,action,next,poll,sent,state,outbox,post } = await fixture(t);
+  const { db,emit,start,action,next,accept,poll,sent,state,outbox,post } = await fixture(t);
   const a = start('A','续期'), b = start('B','续期');
+  assert.throws(() => db.prepare("UPDATE tasks SET chat_id='other',creator_id='A' WHERE id=?").run(b.id),
+    /UNIQUE constraint failed: tasks.creator_id/);
   emit('A','续期',{messageId:a.root_message_id,mentionedBot:true,mentionedOpenIds:['owner']});
   assert.equal(currentSeq(db,'chat'),2);
   assert.equal(await poll(false),null);
@@ -42,8 +56,7 @@ test('多人并行、同文不同单、旧设备不能领取新版任务，答�
   assert.deepEqual(sent.map(s=>s.parent),['m1','m2','m1','m2']);
   emit('B','b@test.example');
   assert.equal(await poll(),null);
-  emit('A','a@test.example');
-  const answer = await next();
+  const answer = await accept(emit('A','a@test.example').messageId);
   assert.equal(answer.sessionRef,'session-A');
   assert.equal(answer.task?.trigger,'answer');
   const ctx = await action(answer,'context');
@@ -55,19 +68,49 @@ test('多人并行、同文不同单、旧设备不能领取新版任务，答�
   assert.equal(sent.at(-1)!.parent,'m1');
 });
 
-test('同人同群多单不猜确认，拒绝代答、冲突编号、失效问题与跨群引用', async t => {
+test('同一人不能新开第二单，关闭后可再申请，分类期间不能把新任务当作旧任务执行', async t => {
+  const { db, start, next, action, emit, state, sent, outbox, poll } = await fixture(t);
+  const first = start('A','第一单');
+  await action(await next(),'ask',{text:'请提供邮箱'});
+  const other = emit('A','第二单',{mentionedBot:true,mentionedOpenIds:['owner']});
+  assert.equal(db.prepare('SELECT count(*) AS n FROM tasks').get()?.n,1);
+  const turn = await next();
+  assert.equal(turn.task?.id, first.id);
+  assert.equal(turn.task?.trigger, 'followup');
+  const ctx = await action(turn,'context');
+  assert.equal(ctx.followups[0].messageId,other.messageId);
+  await action(turn,'complete',{text:'绕过判断'},409);
+  await action(turn,'accept',{messageId:first.root_message_id},409);
+  await action(turn,'busy');
+  await outbox.drain(); await outbox.drain(); await outbox.drain();
+  assert.match(sent.at(-1)!.text,/完成|结束|取消/);
+  assert.equal(state(first.id),'WAITING_USER');
+  assert.equal(await poll(), null);
+  emit('A','取消');
+  assert.equal(state(first.id),'CANCELLED');
+  const second = start('A','第二单');
+  assert.notEqual(second.id, first.id);
+  assert.equal((await next()).task?.id, second.id);
+});
+
+test('确认拒绝代答、冲突编号、失效问题与跨群引用，普通分类不能授权', async t => {
   const { start,next,action,emit,state,outbox,sent,poll } = await fixture(t);
-  const a=start('A','第一单'), b=start('A','第二单');
+  const a=start('A','第一单'), b=start('B','第二单');
   await action(await next(),'ask',{text:'确认第一单',confirmation:true});
   await action(await next(),'ask',{text:'确认第二单',confirmation:true});
   await outbox.drain(); await outbox.drain();
   const parentId = sent.find(m=>m.text.includes('确认第一单'))!.id;
-  emit('A','确认');
   emit('B','确认',{parentId});
   emit('A','确认',{parentId,chatId:'foreign'});
   emit('A',b.id+' 确认',{parentId});
   assert.equal(await poll(),null);
   assert.equal(state(b.id),'WAITING_USER');
+  const bare=emit('A','确认');
+  const classifier=await next();
+  assert.equal(classifier.task?.trigger,'followup');
+  await action(classifier,'accept',{messageId:bare.messageId},409);
+  await action(classifier,'ignore');
+  assert.equal(state(a.id),'WAITING_USER');
   emit('A','确认',{parentId});
   const turn = await next();
   assert.equal(turn.task?.id,a.id);
@@ -78,39 +121,62 @@ test('同人同群多单不猜确认，拒绝代答、冲突编号、失效问�
   assert.equal((await action(await next(),'context')).questions[1].answer.text,'确认');
 });
 
-for (const position of [500,501]) {
-  test('窗口边界，第 '+position+' 条到达后延迟调度，编辑和重复不计数', async t => {
-    const { db,start,next,action,emit,state,poll } = await fixture(t);
-    const root = start('A','续期');
-    await action(await next(),'ask',{text:'哪个账号？'});
-    for (let n=1;n<position;n++) emit('B','无关',{messageType:n===3?'image':'text'});
-    const last = emit('A','final@example.com',{parentId:root.root_message_id});
-    emit('A','final@example.com',{messageId:last.messageId});
-    emit('B','窗口外');
-    const turn = await next();
-    assert.equal(currentSeq(db,'chat'),root.start_seq+position+1);
-    const messages = (await action(turn,'messages')).messages;
-    assert.equal(messages[0].seq,root.deadline_seq);
-    const search = await action(turn,'search',{keyword:'final'});
-    if (position === 500) {
-      assert.equal(turn.task?.trigger,'answer');
-      assert.equal(search.messages.length,1);
-      await action(turn,'complete',{text:'已完成'});
-      assert.equal(state(root.id),'COMPLETED');
-    } else {
-      assert.equal(turn.task?.trigger,'deadline');
-      assert.equal(search.messages.length,0);
-      await action(turn,'ask',{text:'信息不足'});
-      assert.equal(state(root.id),'EXPIRED');
-      emit('A',root.id+' 补充');
-      assert.equal(await poll(),null);
-      assert.notEqual(start('A','重新发起').id,root.id);
-    }
-  });
-}
+test('高消息量不再提前截止，重复投递同一条回答只关联一次', async t => {
+  const { db,start,next,action,emit,state,accept } = await fixture(t);
+  const root = start('A','续期');
+  await action(await next(),'ask',{text:'哪个账号？'});
+  for (let n=0;n<510;n++) emit('B','无关',{messageType:n===3?'image':'text'});
+  const last = emit('A','final@example.com',{parentId:root.root_message_id});
+  emit('A','final@example.com',{messageId:last.messageId,parentId:root.root_message_id});
+  emit('B','无关');
+  const turn = await accept(last.messageId);
+  assert.equal(currentSeq(db,'chat'),root.start_seq+512);
+  assert.equal((await action(turn,'messages')).messages[0].seq,root.start_seq+512);
+  assert.equal((await action(turn,'search',{keyword:'final'})).messages.length,1);
+  await action(turn,'complete',{text:'已完成'});
+  assert.equal(state(root.id),'COMPLETED');
+});
+
+test('分类与后续消息并发，忽略旧批次不误删刚收到的单字母答案', async t => {
+  const { start,next,action,emit,state,accept }=await fixture(t);
+  const task=start('A','查数据');
+  await action(await next(),'ask',{text:'什么时候？A. 今天 B. 昨天'});
+  const chat=emit('A','有人在吗');
+  const classify=await next();
+  assert.equal(classify.task?.trigger,'followup');
+  const answer=emit('A','A');
+  const {followups}=await action(classify,'context');
+  assert.deepEqual(followups.map((m:{messageId:string})=>m.messageId),[chat.messageId]);
+  await action(classify,'accept',{messageId:answer.messageId},409);
+  await action(classify,'ignore');
+  const run=await accept(answer.messageId);
+  assert.equal((await action(run,'context')).questions[0].answer.text,'A');
+  await action(run,'complete',{text:'结束'});
+  assert.equal(state(task.id),'COMPLETED');
+});
+
+test('澄清只计创建后的十分钟，部分补充和继续追问不延期，静默期间也能超时', async t => {
+  const startTime = Date.now();
+  const { start,next,action,emit,state,accept,poll,tick } = await fixture(t);
+  const task = start('A','续期');
+  const request = await next();
+  const deadline = request.task!.deadlineAt!;
+  assert.ok(deadline >= startTime + CLARIFICATION_MS && deadline <= Date.now() + CLARIFICATION_MS + 1);
+  await action(request,'ask',{text:'哪个账号？多久？'});
+  const turn = await accept(emit('A','一年').messageId);
+  await action(turn,'ask',{text:'哪个账号？'});
+  assert.equal(turn.task!.deadlineAt,deadline);
+  tick(deadline-1);
+  assert.equal(state(task.id),'WAITING_USER');
+  tick(deadline);
+  assert.equal(state(task.id),'EXPIRED');
+  emit('A',task.id+' 补充');
+  assert.equal(await poll(),null);
+  assert.notEqual(start('A','重新发起').id,task.id);
+});
 
 test('等待外部不占用运行，早到、重放、旧轮次唤醒及原问题答复', async t => {
-  const {start,next,post,action,emit,state,poll} = await fixture(t);
+  const {start,next,post,action,emit,state,poll,accept,tick} = await fixture(t);
   const task=start('A','外部处理');
   const url='tasks/'+task.id+'/action';
   const wake={action:'wake',requestId:'event',waitId:'w1'};
@@ -123,25 +189,88 @@ test('等待外部不占用运行，早到、重放、旧轮次唤醒及原问�
   const received=await next();
   assert.equal(received.task?.trigger,'external');
   await action(received,'ask',{text:'补充域名'});
-  emit('A','example.com',{parentId:task.root_message_id});
-  const answer=await next();
+  const answer=await accept(emit('A','example.com',{parentId:task.root_message_id}).messageId);
   assert.equal((await action(answer,'context')).questions[0].answer.text,'example.com');
   assert.equal((await action(answer,'suspend',{waitId:'w1'},409)).code,'WAIT_REUSED');
   await action(answer,'suspend',{waitId:'w2'});
   await post(url,{...wake,requestId:'another1'},410);
   assert.equal(state(task.id),'WAITING_EXTERNAL');
-  for(let i=0;i<501;i++) emit('B','无关');
+  tick(answer.task!.deadlineAt!+1);
   assert.equal(await poll(),null);
   await post(url,{action:'wake',requestId:'event2',waitId:'w2'});
   const final = await next();
-  assert.equal((await action(final,'ask',{text:'新问题'},409)).code,'RECONCILE');
-  await action(final,'expire',{text:'核验完毕，已停止剩余操作'});
-  assert.equal(state(task.id),'EXPIRED');
+  await action(final,'complete',{text:'已执行完毕'});
+  assert.equal(state(task.id),'COMPLETED');
   await post(url,{...wake,requestId:'closing'},410);
 });
 
+test('等待外部期间询问进度，交错抵达的唤醒可以重试且不会重复执行', async t=>{
+  const { start,next,action,emit,post,state }=await fixture(t);
+  const task=start('A','统计数据');
+  const url='tasks/'+task.id+'/action';
+  await action(await next(),'suspend',{waitId:'w'});
+  const msg=emit('A','进度怎样了');
+  const classify=await next();
+  assert.equal(classify.task?.trigger,'followup');
+  assert.equal((await action(classify,'context')).followupFrom,'WAITING_EXTERNAL');
+  await action(classify,'accept',{messageId:msg.messageId},409);
+  const wake={action:'wake',requestId:'event',waitId:'w'};
+  assert.equal((await post(url,wake,409)).code,'WAIT_NOT_REGISTERED');
+  const check=await post(url,{action:'waiting',waitId:'w'});
+  assert.equal(check.waiting,false);
+  assert.equal(check.followup,true);
+  await action(classify,'progress',{text:'仍在统计'});
+  await action(classify,'ignore');
+  assert.equal(state(task.id),'WAITING_EXTERNAL');
+  const first=await post(url,wake);
+  assert.deepEqual(await post(url,wake),first);
+  const final=await next();
+  assert.equal(final.task?.trigger,'external');
+  await action(final,'complete',{text:'完成'});
+});
+
+test('分类轮可识别自然语言取消，撤回的候选不能取消任务', async t=>{
+  const { start,next,action,emit,stream,state }=await fixture(t);
+  const task=start('A','查询数据');
+  await action(await next(),'ask',{text:'统计周期是什么？'});
+  const first=emit('A','刚才那条查询不想要了');
+  const stale=await next();
+  stream.recall('chat',first.messageId);
+  await action(stale,'cancel',{},409);
+  await action(stale,'ignore');
+  assert.equal(state(task.id),'WAITING_USER');
+  emit('A','刚才的请求可以放弃了');
+  const live=await next();
+  assert.equal(live.task?.trigger,'followup');
+  await action(live,'cancel');
+  assert.equal(state(task.id),'CANCELLED');
+});
+
+test('外部工单仍缺参数时超时，先停止外部操作再释放名额',async t=>{
+  const { start,next,action,post,db,tick,state,poll }=await fixture(t);
+  const task=start('A','查询数据');
+  const url='tasks/'+task.id+'/action';
+  await action(await next(),'suspend',{waitId:'planning'});
+  await post(url,{action:'wake',requestId:'needs-period',waitId:'planning'});
+  await action(await next(),'ask',{text:'哪个统计周期？'});
+  // 模拟十分钟过去，后续的 HTTP 处理也需要看到已经过期的截止时间。
+  db.prepare('UPDATE tasks SET deadline_at=? WHERE id=?').run(Date.now()-1,task.id);
+  tick();
+  const stop=await next();
+  assert.equal(stop.task?.trigger,'deadline');
+  assert.equal(state(task.id),'RUNNING');
+  await action(stop,'ask',{text:'不应重复追问'},409);
+  await action(stop,'suspend',{waitId:'stopping'});
+  tick();
+  assert.equal(await poll(),null);
+  await post(url,{action:'wake',requestId:'stopped',waitId:'stopping'});
+  await action(await next(),'expire',{text:'已核实外部操作停止'});
+  assert.equal(state(task.id),'EXPIRED');
+  assert.notEqual(start('A','新任务').id,task.id);
+});
+
 test('版本、租约和设备校验，拒收专属回调；撤回答复后旧运行失效',async t=>{
-  const {start,next,post,action,emit,stream,db}=await fixture(t);
+  const {start,next,post,action,emit,stream,db,accept}=await fixture(t);
   const task=start('A','更正请求'),r=await next();
   await action(r,'context',{version:0},409);
   await action(r,'messages',{leaseId:'stale'},409);
@@ -151,11 +280,13 @@ test('版本、租约和设备校验，拒收专属回调；撤回答复后旧�
   await action(r,'progress',{text:'正在核对'});
   await action(r,'ask',{text:'提供账号'});
   const m=emit('A','incorrect',{parentId:task.root_message_id});
-  const reply=await next();
+  const reply=await accept(m.messageId);
   stream.recall('chat',m.messageId);
   await action(reply,'complete',{text:'过时分析'},409);
   const corrected=await next();
   const context=await action(corrected,'context');
+  assert.equal(context.task.invalidatedMessageId,m.messageId);
+  assert.equal(context.questions[0].previousAnswerId,m.messageId);
   assert.equal(context.questions[0].answer,undefined);
   assert.ok(!JSON.stringify(context).includes('incorrect'));
   db.prepare("UPDATE runs SET lease_expires_at='2000' WHERE id=?").run(corrected.runId);
@@ -236,7 +367,7 @@ test('取消严格匹配发起人，外部操作需确认停止，过期唤醒�
   assert.equal(state(queued.id),'CANCELLED');
   const active=start('B','长任务');
   await action(await next(),'suspend',{waitId:'waiting-1'});
-  emit('B','取消',{parentId:active.root_message_id});
+  emit('B','取消');
   const cancel=await next();
   assert.equal(cancel.task?.trigger,'cancel');
   const url='tasks/'+active.id+'/action';
@@ -249,17 +380,29 @@ test('取消严格匹配发起人，外部操作需确认停止，过期唤醒�
   assert.equal(await poll(),null);
 });
 
-test('闲聊不唤醒，等待期间仍能用引用补充普通文本，设备并发及停用受限',async t=>{
-  const {start,next,action,emit,poll,post,db,agent,state}=await fixture(t);
+test('发起人的闲聊交给模型静默忽略，其他人不能代答，设备并发及停用受限',async t=>{
+  const {start,next,action,emit,poll,post,db,agent,state,accept,outbox,sent}=await fixture(t);
   const a=start('A','主题');
   const full=await post('poll',{state:'busy',activeRuns:1,taskProtocol:1,taskCapacity:1});
   assert.equal(full.run,null);
   await action(await next(),'ask',{text:'会议的标题是什么？'});
-  emit('A','大家吃饭了吗');
+  await outbox.drain(); await outbox.drain();
+  emit('B','替他回答',{parentId:sent.at(-1)!.id});
   assert.equal(await poll(),null);
-  emit('A','工程讨论',{parentId:a.root_message_id});
-  const run=await next();
-  assert.equal((await action(run,'context')).questions[0].answer.text,'工程讨论');
+  await outbox.drain();
+  const before=sent.length;
+  const chat=emit('A','大家吃饭了吗');
+  const classify=await next();
+  assert.equal(classify.task?.trigger,'followup');
+  assert.equal((await action(classify,'context')).followups[0].messageId,chat.messageId);
+  await action(classify,'ignore');
+  await outbox.drain();
+  assert.equal(sent.length,before);
+  assert.equal(state(a.id),'WAITING_USER');
+  const run=await accept(emit('A','工程讨论',{parentId:a.root_message_id}).messageId);
+  const ctx=await action(run,'context');
+  assert.equal(ctx.questions[0].answer.text,'工程讨论');
+  assert.ok(!JSON.stringify(ctx).includes('大家吃饭了吗'));
   db.prepare("UPDATE agents SET status='disabled' WHERE id=?").run(agent.id);
   await action(run,'context',{},404);
   assert.equal(state(a.id),'RUNNING');
@@ -324,4 +467,54 @@ test('按群派单保留发起人。同群另一人可以新开任务，不得�
   assert.equal(answer.task?.trigger,'answer');
   assert.equal((await f.action(answer,'context')).questions[0].answer.senderId,'alice');
   assert.equal(f.db.prepare('SELECT count(*) AS n FROM tasks').get()?.n,2);
+});
+
+test('已读批次撤回一条后，不以同批闲聊替代取消依据，留下的消息可重新判断',async t=>{
+  const { start,next,action,emit,stream,state }=await fixture(t);
+  const task=start('A','看登录记录');
+  await action(await next(),'ask',{text:'哪个时间范围？'});
+  const pending=emit('A','之前的查询就作罢');
+  const other=emit('A','谁有时间？');
+  const run=await next();
+  assert.equal((await action(run,'context')).followups.length,2);
+  stream.recall('chat',pending.messageId);
+  await action(run,'cancel',{},409);
+  await action(run,'ignore');
+  const retry=await next();
+  assert.deepEqual((await action(retry,'context')).followups.map((m:{messageId:string})=>m.messageId),[other.messageId]);
+  await action(retry,'ignore');
+  assert.equal(state(task.id),'WAITING_USER');
+});
+
+test('分类仍在进行时到期，不接受过期决定，终态不再保存候选',async t=>{
+  const { start,db,next,action,emit,state,poll }=await fixture(t);
+  const task=start('A','登录明细');
+  await action(await next(),'ask',{text:'哪天？'});
+  const m=emit('A','昨天');
+  const run=await next();
+  db.prepare('UPDATE tasks SET deadline_at=? WHERE id=?').run(Date.now()-1,task.id);
+  await action(run,'accept',{messageId:m.messageId});
+  assert.equal(state(task.id),'EXPIRED');
+  assert.equal(db.prepare('SELECT count(*) n FROM task_followups').get()?.n,0);
+  assert.equal(await poll(),null);
+});
+
+test('在首轮处理期间收件，分类重试不结束任务，并且不污染主会话',async t=>{
+  const { start,next,action,emit,state,post,poll }=await fixture(t);
+  const task=start('A','查询');
+  const first=await next();
+  const m=emit('A','中午约饭？');
+  assert.equal(await poll(),null);
+  await action(first,'ask',{text:'哪天？',sessionRef:'main'});
+  for (let i=0;i<2;i++) {
+    const run=await next();
+    assert.equal(run.task?.trigger,'followup');
+    assert.equal((await action(run,'context')).followups[0].messageId,m.messageId);
+    await post('runs/'+run.runId+'/report',{leaseId:run.leaseId,status:'failed',sessionRef:'junk'});
+    assert.equal(state(task.id),'WAITING_USER');
+  }
+  assert.equal(await poll(),null);
+  const answer=emit('A','昨天');
+  await action(await next(),'accept',{messageId:answer.messageId});
+  assert.equal((await next()).sessionRef,'main');
 });

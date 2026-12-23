@@ -65,6 +65,7 @@ export class Poller {
             state: this.active > 0 ? 'busy' : 'idle',
             activeRuns: this.active,
             taskProtocol: 1,
+            taskFollowups: true,
             taskCapacity: config.taskCapacity ?? 2,
             runtimeVersion: this.runtimeVersion,
             bridgeVersion: BRIDGE_VERSION,

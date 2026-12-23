@@ -14,8 +14,8 @@ import { ConfigHandle, type BridgeConfig } from '../src/config.js';
 import { Runner } from '../src/runner.js';
 
 // 只有模型和飞书由测试替身模拟。运行进程、sa 子命令、本地 IPC、HTTP 及任务存储使用真实实现。
-test('群内提问后释放运行，回复同一问题唤醒原会话，最终仅发一次结果', { skip: process.platform === 'win32' }, async t => {
-  const { app, db, token, agent, start, emit, outbox, sent } = await setup();
+test('普通澄清忽略闲聊，裸 A 经独立分类轮转回原会话，最终仅发一次结果', { skip: process.platform === 'win32' }, async t => {
+  const { app, db, token, agent, start, emit, outbox, sent, tick } = await setup();
   const home = mkdtempSync(join(tmpdir(), 'sa-roundtrip-'));
   const fake = join(home, 'fake-model.cjs');
   const vars = ['STAFF_AGENT_HOME', 'STAFF_AGENT_CODEX_BIN', 'STAFF_AGENT_CODEX_ARGS', 'STAFF_AGENT_TASK_CWD'];
@@ -44,18 +44,29 @@ const call = (...args) => {
   return result;
 };
 assert.ok(fs.readFileSync(0, 'utf8').includes(env.SA_TASK_ID));
-send({type:'thread.started',thread_id:'session-1'});
+const classify = env.SA_TASK_TRIGGER === 'followup';
+send({type:'thread.started',thread_id:classify?'classification-session':'session-1'});
 const state = call('context');
 assert.equal(state.task.id, env.SA_TASK_ID);
 if (env.SA_TASK_TRIGGER === 'request') {
   assert.equal(call('search', '--keyword', '整理').messages.length, 1);
-  assert.equal(call('ask', '--text', '需要哪段文字？').status, 'WAITING_USER');
+  assert.equal(call('ask', '--text', '整理哪天的会议？A. 今天 B. 昨天').status, 'WAITING_USER');
+} else if (classify) {
+  assert.ok(!process.argv.includes('session-1'));
+  assert.equal(state.followups.length, 1);
+  const item = state.followups[0];
+  if (item.text === 'A') call('accept', '--message-id', item.messageId);
+  else {
+    assert.equal(item.text,'周末去哪玩');
+    call('ignore');
+  }
 } else {
   assert.equal(env.SA_TASK_TRIGGER, 'answer');
   assert.ok(process.argv.includes('session-1'));
   const q = state.questions.at(-1);
   assert.equal(q.id, env.SA_TASK_QUESTION_ID);
-  assert.equal(q.answer.text, '今天开会');
+  assert.equal(q.answer.text, 'A');
+  assert.ok(!JSON.stringify(state).includes('周末去哪玩'));
   assert.equal(call('complete', '--text', '整理完成').status, 'COMPLETED');
 }
 send({type:'item.completed', item:{type:'agent_message',text:'不应发出的第二条结果'}});
@@ -69,14 +80,16 @@ send({type:'turn.completed'});
     runtime: 'codex', cwd: join(home, 'private'), taskCwd: home, workspaces: [], machineName: 'test', createdAt: '',
   };
   const runner = new Runner(api, new ConfigHandle(config));
-  const request = start('bob', '整理一段文字');
-  const turn = async () => {
+  const request = start('bob', '整理会议记录');
+  const turn = async (trigger:string) => {
+    tick();
     const res = await api.poll(
-      { state: 'idle', activeRuns: 0, taskProtocol: 1, taskCapacity: 2 },
+      { state: 'idle', activeRuns: 0, taskProtocol: 1, taskFollowups: true, taskCapacity: 2 },
       AbortSignal.timeout(3_000),
     );
     assert.ok(res.run);
     assert.equal(res.run.task?.id, request.id);
+    assert.equal(res.run.task?.trigger,trigger);
     await runner.execute(res.run);
     await outbox.drain();
     await outbox.drain();
@@ -84,12 +97,19 @@ send({type:'turn.completed'});
   await outbox.drain();
   assert.equal(sent.length, 1);
   assert.equal(sent[0]!.parent, request.root_message_id);
-  await turn();
+  await turn('request');
   assert.equal(sent.length, 2);
-  assert.match(sent[1]!.text, /需要哪段文字/);
+  assert.match(sent[1]!.text, /整理哪天的会议/);
   assert.equal(sent[1]!.parent, request.root_message_id);
-  emit('bob', '今天开会', { parentId: sent[1]!.id });
-  await turn();
+  emit('bob','周末去哪玩');
+  await turn('followup');
+  assert.equal(sent.length, 2);
+  emit('bob','A');
+  tick();
+  const old=await api.poll({state:'idle',activeRuns:0,taskProtocol:1,taskCapacity:2}, AbortSignal.timeout(3_000));
+  assert.equal(old.run,null);
+  await turn('followup');
+  await turn('answer');
   assert.equal(sent.length, 3);
   assert.equal(sent[2]!.parent, request.root_message_id);
   assert.equal(sent[2]!.text, '［' + request.id + '］整理完成');

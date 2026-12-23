@@ -240,6 +240,26 @@ never proxies model calls and never stores model keys.
 
 ## Using it in Feishu
 
+### Groups enabled for group tasks
+
+In a group listed in `TASK_CHAT_IDS`, start a task with `@bot @Alice please look at this error`.
+If the group also appears in `TASK_MEMBER_MENTION_CHAT_IDS`, mentioning one bound member is enough.
+
+- **Each requester can have one active group task** across all enabled groups and agents. Other
+  requesters can work in parallel. Finish or cancel the current task before starting another.
+- For ordinary questions, answer in the original chat. A single `A` is enough to select option A.
+  The platform waits about two seconds and batches up to 12 messages. The local agent classifies
+  them in a separate session and silently ignores unrelated chat. Sensitive actions still require
+  the requester to reply directly to the confirmation prompt or include the task ID in a text reply.
+- Clarification expires **10 minutes after creation**. Follow-ups never extend it. Execution and
+  external approvals may continue. Send `cancel` in the original group to cancel without another
+  confirmation. The agent must verify that any external work has stopped before releasing the slot.
+
+Before upgrading, resolve any overlapping tasks for the same requester and back up SQLite. Upgrade
+and restart the Bridge before upgrading the platform. See the [upgrade guide](docs/group-tasks.md).
+
+### Direct messages and groups using the original routing
+
 | Scenario | How |
 |---|---|
 | Direct message to the bot | Just send the instruction; executed by the bot owner's own primary agent |
@@ -300,9 +320,9 @@ app capability. The login page then shows **Sign in with Feishu**.
   `~/.staff-agent/config.json`; the platform has no idea which ones exist. Directories are local
   paths — uploading them would only produce a stale copy. Multi-turn conversations share the primary
   agent session, so context survives directory switches.
-- The platform delivers only the raw Feishu text; `#name` / `#list` resolution, directory selection
-  and the workspace list in the prompt are all done locally by the gateway. After a task the gateway
-  reports the **actual working directory**, visible in the console's run detail.
+- With the original routing, the gateway resolves `#name` and `#list` locally and reports the
+  actual working directory. Opt-in group tasks run in the designated primary workspace, with
+  a separate session for each task.
 - When a workspace has no description, the client asks the local runtime to actually read the
   directory and summarize its responsibility in one sentence.
 - **Workspace changes take effect immediately**: the gateway reloads on `config.json` mtime, no
@@ -403,8 +423,8 @@ All configuration is via environment variables; no credentials live in the repo.
 | `TASK_CHAT_IDS` | empty | Comma-separated Feishu chat IDs that use [group tasks](docs/group-tasks.md). Requires full group message and history access. |
 | `TASK_MEMBER_MENTION_CHAT_IDS` | empty | Comma-separated subset of `TASK_CHAT_IDS` where mentioning a single bound member can start a task without a bot mention. |
 | `TASK_IMAGE_CHAT_IDS` | empty | Subset of `TASK_CHAT_IDS` allowed to read task-linked images on demand. [Pair a device public key](docs/group-tasks.md) and use a vision-capable local runtime. |
-| `TASK_RETENTION_DAYS` | `7` | Days to cache group message text (1–365). The clarification window is always 500 messages. |
-| `AGENT_TIMEOUT_SEC` | `1800` | Per-task timeout |
+| `TASK_RETENTION_DAYS` | `7` | Days to cache group message text (1–365). Clarification expires 10 minutes after task creation. |
+| `AGENT_TIMEOUT_SEC` | `1800` | Per-run timeout, independent of the clarification deadline |
 | `POLL_HOLD_MS` | `25000` | Long-poll hold time, must be below the reverse proxy idle timeout |
 | `RUN_LEASE_MS` | `120000` | Task lease; expired leases are requeued |
 | `RUN_MAX_ATTEMPTS` | `3` | Maximum re-deliveries |
@@ -486,10 +506,9 @@ staff-agent-platform/
 
 - A Feishu long connection allows only one instance per app; multiple instances require switching to
   HTTP event subscription.
-- Text messages only; images, files and voice are not forwarded to the agent yet.
-- Group chats require `@bot + @person`; there is no implicit routing to "whoever ran it last".
-- Tasks for one agent run serially, queued in arrival order (workspaces are directories, not parallel
-  to the primary agent).
+- Image access requires an enabled group and a paired device. File and voice messages are unsupported.
+- Turns for the same group task run serially. Tasks from different requesters can run concurrently
+  up to the device's `taskCapacity` (default 2, range 1–8).
 - The platform does not proxy model calls; model quota and credentials are managed by each employee's
   local CLI.
 - The Skill marketplace shares packages by signed-in identity and has no approval workflow or secret

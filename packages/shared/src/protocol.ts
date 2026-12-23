@@ -69,6 +69,8 @@ export type EnrollPollResponse = z.infer<typeof EnrollPollResponseSchema>;
 /** 长轮询请求：携带运行时状态，平台据此判断在线与忙闲。 */
 export const PollRequestSchema = z.object({
   taskProtocol: z.literal(1).optional(),
+  /** 独立声明后续消息分类能力，旧平台仍能按原协议收取心跳。 */
+  taskFollowups: z.boolean().optional(),
   taskCapacity: z.number().int().min(1).max(8).optional(),
   state: BridgeStateSchema,
   activeRuns: z.number().int().min(0).max(64),

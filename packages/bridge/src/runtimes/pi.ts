@@ -57,8 +57,8 @@ export class PiAdapter implements RuntimeAdapter {
 
   /** 执行一次任务。 */
   async run(options: RunOptions): Promise<RunOutcome> {
-    // read 工具会把整张图片嵌入 Pi 的 JSONL。含图轮次只用内存会话，由 sa task context 恢复任务证据。
-    const ephemeral = options.taskEnv?.SA_TASK_HAS_IMAGES === '1';
+    // 不在 Pi 的 JSONL 中保留候选闲聊或整张图片。这些轮次从 sa task context 恢复任务证据。
+    const ephemeral = options.taskEnv?.SA_TASK_HAS_IMAGES === '1' || options.taskEnv?.SA_TASK_TRIGGER === 'followup';
     const sessionRef = ephemeral ? '' : options.sessionRef ?? randomUUID();
     const extraArgs = (process.env.STAFF_AGENT_PI_ARGS ?? '').split(' ').filter(Boolean);
     const args = ['--mode', 'rpc', ...(ephemeral ? ['--no-session'] : ['--session-id', sessionRef]), ...extraArgs];

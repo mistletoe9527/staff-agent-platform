@@ -20,6 +20,10 @@ export interface TaskRow {
   trigger: TaskAssignment['trigger'];
   start_seq: number;
   deadline_seq: number;
+  deadline_at: number;
+  stop_reason: 'cancel' | 'deadline' | null;
+  followup_from: 'WAITING_USER' | 'WAITING_EXTERNAL' | null;
+  invalidated_message_id: string | null;
   run_id: string;
 }
 
@@ -30,6 +34,7 @@ export interface Question {
   confirmation: number;
   reply_id: string | null;
   answer_id: string | null;
+  previous_answer_id: string | null;
   closed: number;
 }
 
@@ -41,6 +46,7 @@ export function assignment(t: TaskRow): TaskAssignment {
   return {
     id: t.id, version: t.version, trigger: t.trigger, chatId: t.chat_id, creatorId: t.creator_id,
     startSeq: t.start_seq, deadlineSeq: t.deadline_seq, rootMessageId: t.root_message_id,
+    deadlineAt: t.deadline_at, invalidatedMessageId: t.invalidated_message_id ?? undefined,
     questionId: t.question_id ?? undefined, waitId: t.wait_id ?? undefined,
   };
 }
@@ -86,7 +92,7 @@ export function queueTurn(db: Db, t: TaskRow, trigger: TaskAssignment['trigger']
     .get(t.conversation_id) as { session_ref: string | null };
   const run = createRun(db, {
     agentId: t.agent_id, deviceId: t.device_id, conversationId: t.conversation_id,
-    taskId: t.id, sessionRef: conversation.session_ref, feishuChatId: t.chat_id,
+    taskId: t.id, sessionRef: trigger === 'followup' ? null : conversation.session_ref, feishuChatId: t.chat_id,
     createdByOpenId: t.creator_id, feishuMessageId: t.root_message_id, prompt,
   });
   db.prepare('UPDATE tasks SET run_id=?,trigger=? WHERE id=?').run(run.id, trigger, t.id);
@@ -97,6 +103,7 @@ export function queueTurn(db: Db, t: TaskRow, trigger: TaskAssignment['trigger']
 
 export function ask(db: Db, t: TaskRow, text: string, confirmation: boolean, seq: number): string {
   closeQuestion(db, t.id);
+  db.prepare('UPDATE tasks SET invalidated_message_id=NULL WHERE id=?').run(t.id);
   const id = newId('q');
   db.prepare('INSERT INTO task_questions(id,task_id,text,confirmation,asked_seq) VALUES(?,?,?,?,?)')
     .run(id, t.id, text, Number(confirmation), seq);
@@ -109,10 +116,42 @@ export function ask(db: Db, t: TaskRow, text: string, confirmation: boolean, seq
 
 export function finishTask(db: Db, t: TaskRow, status: TaskStatus, text: string): void {
   closeQuestion(db, t.id);
+  db.prepare('DELETE FROM task_followups WHERE task_id=?').run(t.id);
+  db.prepare('UPDATE tasks SET followup_from=NULL WHERE id=?').run(t.id);
   transition(db, t, status, status);
   // 保留工作区原有的业务拒绝话术。其余消息标明任务，便于区分同群并发。
   const content = status === 'REJECTED' ? text : `［${t.id}］${text}`;
   enqueueReply(db, t.chat_id, t.root_message_id, content, t.id);
 }
 
-export const expiredText = '任务已关闭。发起后的 500 条群消息内信息仍不足，请补齐需求后重新发起。';
+export const expiredText = '任务已关闭。从发起算起 10 分钟内未完成需求澄清，请补齐信息后重新发起。';
+
+// 所有调用者在同一事务中验证状态、处理租约并通知 inbox。
+export function stopTask(db: Db, t: TaskRow, reason: 'cancel' | 'deadline'): void {
+  if (isFinal(t) || t.stop_reason) return;
+  const liveWork = t.status === 'RUNNING' && t.trigger !== 'followup';
+  if (t.status === 'RUNNING' || t.status === 'QUEUED') invalidateRun(db, t);
+  closeQuestion(db, t.id);
+  db.prepare('DELETE FROM task_followups WHERE task_id=?').run(t.id);
+  db.prepare('UPDATE tasks SET followup_from=NULL,stop_reason=? WHERE id=?').run(reason,t.id);
+  t.stop_reason = reason;
+  t.followup_from = null;
+  if (t.wait_id || (liveWork && reason === 'cancel')) {
+    queueTurn(db, t, reason, (reason === 'cancel' ? '发起人要求取消。' : '已到 10 分钟澄清截止时间。') +
+      '禁止新操作。先核对外部操作及已执行部分，停止后报告实际结果。');
+  } else if (reason === 'cancel') finishTask(db, t, 'CANCELLED', '已取消任务。');
+  else finishTask(db, t, 'EXPIRED', expiredText);
+}
+
+export function acceptAnswer(db: Db, t: TaskRow, q: Question, m: import('../feishu/stream.js').StoredMessage): void {
+  if (m.chatId !== t.chat_id || m.senderOpenId !== t.creator_id || m.revoked ||
+      q.id !== t.question_id || q.task_id !== t.id || q.closed || t.stop_reason || m.createdAt >= t.deadline_at) {
+    throw new Error('答复已失效');
+  }
+  db.prepare('UPDATE task_questions SET closed=1, answer_id=? WHERE id=?').run(m.messageId, q.id);
+  db.prepare("INSERT INTO task_messages VALUES(?,?, 'answer',?)").run(t.id, m.messageId, m.seq);
+  db.prepare('UPDATE tasks SET followup_from=NULL, invalidated_message_id=NULL WHERE id=?').run(t.id);
+  const body = m.text.replace(/@_user_\d+|@_all/g,' ').replace(t.id,'').trim();
+  queueTurn(db, t, 'answer', (q.confirmation ? '明确回复' : '已采纳补充，不能作为操作授权') +
+    `（${m.senderOpenId}）\n问题：${q.text}\n消息：${body}${m.imageCount ? ' [图片，请查看本次答复]' : ''}`);
+}

@@ -75,8 +75,10 @@ export async function setup(verifyTask?: (id: string) => Promise<boolean>, membe
     assert.equal(res.statusCode,expected, res.body);
     return res.json();
   }
+  const tick = (now = Date.now()+3000) => router.tick(now);
   async function poll(protocol=true):Promise<RunAssignment|null> {
-    return (await post('poll',{state:'idle',activeRuns:0,...(protocol && {taskProtocol:1,taskCapacity:2})})).run;
+    tick();
+    return (await post('poll',{state:'idle',activeRuns:0,...(protocol && {taskProtocol:1,taskCapacity:2,taskFollowups:true})})).run;
   }
   async function action(run: RunAssignment, action:string, fields:object={}, expected=200) {
     return post('tasks/'+run.task!.id+'/action',{
@@ -84,5 +86,5 @@ export async function setup(verifyTask?: (id: string) => Promise<boolean>, membe
       ...(!['context','search','messages'].includes(action) && {requestId:randomUUID()}),...fields,
     },expected);
   }
-  return {app,db,token,device,agent,emit,start,poll,outbox,stream,post,action,sent,client,inbox,config,logger};
+  return {app,tick,db,token,device,agent,emit,start,poll,outbox,stream,post,action,sent,client,inbox,config,logger};
 }

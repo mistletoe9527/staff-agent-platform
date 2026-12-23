@@ -346,7 +346,7 @@ export class ChatStream {
     }
   }
 
-  /** 短暂等待乱序事件。已有游标之前的新消息不得更改已派发任务的 500 条边界。 */
+  /** 短暂等待乱序事件。已有游标之前的新消息不得改写已派发任务的证据顺序。 */
   flush(now = Date.now()): void {
     for (const chatId of this.groups) {
       if (this.checkingChat !== chatId && isSynced(this.db, chatId)) this.commitBatch(chatId, now);

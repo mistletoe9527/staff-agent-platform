@@ -47,3 +47,26 @@ CREATE TABLE task_outbox (
 CREATE INDEX task_outbox_due ON task_outbox(due_at) WHERE delivered_at IS NULL;
 CREATE INDEX task_outbox_replies ON task_outbox(message_id);
 `;
+
+// 旧库若同人仍有多张在途单，迁移原子失败，先收尾再升级，禁止静默删除或取消。
+export const SINGLE_TASK_SQL = `
+CREATE UNIQUE INDEX tasks_active_creator ON tasks(creator_id)
+  WHERE status IN ('CREATED','QUEUED','RUNNING','WAITING_USER','WAITING_EXTERNAL');
+ALTER TABLE tasks ADD COLUMN deadline_at INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tasks ADD COLUMN invalidated_message_id TEXT;
+ALTER TABLE tasks ADD COLUMN followup_from TEXT;
+ALTER TABLE tasks ADD COLUMN stop_reason TEXT;
+ALTER TABLE task_questions ADD COLUMN previous_answer_id TEXT;
+UPDATE tasks SET deadline_at=CAST(coalesce(
+  (SELECT unixepoch(min(e.created_at),'subsec') FROM task_events e WHERE e.task_id=tasks.id),
+  unixepoch(updated_at,'subsec'),unixepoch()
+)*1000 AS INTEGER) + 600000, deadline_seq=9007199254740991
+  WHERE status IN ('CREATED','QUEUED','RUNNING','WAITING_USER','WAITING_EXTERNAL');
+CREATE INDEX tasks_deadlines ON tasks(deadline_at) WHERE status='WAITING_USER' OR followup_from='WAITING_USER';
+CREATE TABLE task_followups (
+  task_id TEXT NOT NULL REFERENCES tasks(id), message_id TEXT NOT NULL, seq INTEGER NOT NULL,
+  due_at INTEGER NOT NULL, batch TEXT, attempts INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(task_id, message_id)
+);
+CREATE INDEX task_followups_due ON task_followups(due_at) WHERE batch IS NULL;
+`;
