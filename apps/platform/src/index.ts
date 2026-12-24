@@ -17,6 +17,7 @@ import { registerAuthRoutes } from './http/routes-auth.js';
 import { registerBindRoutes } from './http/routes-bind.js';
 import { registerBridgeRoutes } from './http/routes-bridge.js';
 import { registerSkillRoutes } from './http/routes-skills.js';
+import { registerProfileRoutes } from './http/routes-profile.js';
 import { ChatStream } from './feishu/stream.js';
 import { TaskRouter } from './services/task-router.js';
 import { TaskOutbox } from './services/task-outbox.js';
@@ -126,6 +127,7 @@ async function main(): Promise<void> {
   registerAdminRoutes(app, { db, config, feishu, logger });
   registerAuthRoutes(app, { db, config, oauth, logger });
   registerSkillRoutes(app, { db, config, logger });
+  registerProfileRoutes(app, { db, config });
   registerBindRoutes(app, { config, enroll, oauth, logger });
 
   // 前端单页应用回退；/api 下的 404 保持 JSON

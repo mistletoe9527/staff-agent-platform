@@ -221,6 +221,7 @@ sa agents update frontend --ai-description   # directory changed, regenerate the
 sa agents remove frontend                    # delete the workspace (local config only, files kept)
 
 # Other commands
+sa open-id <email or prefix>   # resolve a Feishu-bound open_id by email prefix (first match; --json for full result)
 sa status     # login state, runtime version, process
 sa doctor     # check pi / claude / codex and platform connectivity
 sa logs       # path to the log file (~/.staff-agent/logs/bridge.log)
@@ -380,6 +381,7 @@ Everything is outbound from the gateway; the platform never connects to employee
 | POST | `/api/bridge/runs/:id/ack` | Bearer | Claim confirmation, renews the lease |
 | POST | `/api/bridge/runs/:id/steps` | Bearer | Batch step upload (idempotent) |
 | POST | `/api/bridge/runs/:id/report` | Bearer | Terminal state, result, usage, runtime session, actual cwd |
+| GET | `/api/bridge/open-id?email=<prefix>` | Bearer | Resolve a Feishu open_id by email prefix (first match) |
 | GET | `/api/health` | — | Health check |
 
 **There is no separate heartbeat endpoint**: long polling is the heartbeat. The `poll` body carries
@@ -390,7 +392,7 @@ link, one less place for state to drift.
 
 | Table | Description |
 |---|---|
-| `agents` | Feishu person ↔ agent: only primary agents are stored (`is_primary = 1`); `cwd`/`description` come from the gateway heartbeat; workspaces live on the employee machine |
+| `agents` | Feishu person ↔ agent: only primary agents are stored (`is_primary = 1`); `cwd`/`description` come from the gateway heartbeat; workspaces live on the employee machine; `email` is the optional email mapping editable in the employee sidebar or admin agent list |
 | `devices` | Device, machine fingerprint, token hash, last heartbeat, idle/busy state |
 | `enroll_codes` | Binding code hash, expiry, single-use token transfer column |
 | `conversations` | Agent + Feishu conversation + thread → runtime sessionRef (multi-turn continuation) |

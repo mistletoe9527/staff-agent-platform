@@ -20,9 +20,9 @@ export function listAgentViews(db: Db, filter: AgentListFilter): AgentView[] {
   const where: string[] = [];
   const params: Array<string> = [];
   if (filter.q) {
-    where.push('(name LIKE ? OR feishu_open_id LIKE ? OR feishu_name LIKE ? OR description LIKE ? OR cwd LIKE ?)');
+    where.push('(name LIKE ? OR feishu_open_id LIKE ? OR feishu_name LIKE ? OR email LIKE ? OR description LIKE ? OR cwd LIKE ?)');
     const like = `%${filter.q}%`;
-    params.push(like, like, like, like, like);
+    params.push(like, like, like, like, like, like);
   }
   if (filter.status) {
     where.push('status = ?');
@@ -50,6 +50,7 @@ export function listAgentViews(db: Db, filter: AgentListFilter): AgentView[] {
       feishuOpenId: row.feishu_open_id,
       feishuName: row.feishu_name,
       feishuAvatarUrl: row.feishu_avatar ?? null,
+      email: row.email ?? null,
       runtime: row.runtime,
       status: row.status,
       isPrimary: row.is_primary === 1,

@@ -49,6 +49,12 @@ export class PlatformApi {
     return headers;
   }
 
+  /** 按邮箱前缀查询飞书绑定的 open_id；多个匹配时平台固定返回第一个。 */
+  async resolveOpenId(email: string): Promise<{ ok: true; openId: string; email: string }> {
+    const params = new URLSearchParams({ email });
+    return this.request<{ ok: true; openId: string; email: string }>('GET', `/api/bridge/open-id?${params.toString()}`, undefined);
+  }
+
   /** 注册设备，返回绑定码。 */
   async register(request: RegisterRequest): Promise<RegisterResponse> {
     return this.request<RegisterResponse>('POST', '/api/bridge/register', request);

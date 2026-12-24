@@ -184,6 +184,8 @@ export interface AgentView {
   feishuName: string | null;
   /** 飞书头像 URL（绑定时同步；无权限时为空） */
   feishuAvatarUrl: string | null;
+  /** 邮箱（平台绑定的身份映射；未绑定为空） */
+  email: string | null;
   runtime: AgentRuntime;
   status: AgentStatus;
   /** 恒为 true：平台侧只存在主 Agent（数字员工），子工作区只在本机 */

@@ -3,7 +3,7 @@ import { z } from 'zod';
 import type { AgentStatus, RunStatus } from '@staff-agent/shared';
 import type { Config } from '../config.js';
 import type { Db } from '../db/client.js';
-import { deleteAgentAccount, findAgentById, updateAgent } from '../domain/agents.js';
+import { deleteAgentAccount, findAgentByEmail, findAgentById, normalizeEmail, updateAgent } from '../domain/agents.js';
 import type { FeishuPort } from '../feishu/client.js';
 import { syncAgentProfile } from '../services/identity-service.js';
 import { audit } from '../domain/audit.js';
@@ -34,6 +34,8 @@ const AgentPatchSchema = z.object({
   status: z.enum(['active', 'disabled']).optional(),
   /** 工作区说明：管理员也可以在这里补写，客户端下次上报会覆盖 */
   description: z.string().max(500).nullable().optional(),
+  /** 邮箱：统一存小写；null 表示清除 */
+  email: z.string().trim().min(3).max(254).email().nullable().optional(),
 });
 
 /** 管理后台路由。全部走 Cookie 会话，不做多级权限（私有化单租户场景）。 */
@@ -123,14 +125,25 @@ export function registerAdminRoutes(app: FastifyInstance, deps: AdminRouteDeps):
     if (!parsed.success) return reply.code(400).send({ ok: false, error: '参数格式错误' });
     const agent = findAgentById(db, params.id);
     if (!agent) return reply.code(404).send({ ok: false, error: 'Agent 不存在' });
-    updateAgent(db, params.id, parsed.data);
+    const patch = { ...parsed.data };
+    if (patch.email !== undefined) {
+      const email = patch.email === null ? null : normalizeEmail(patch.email);
+      if (email) {
+        const owner = findAgentByEmail(db, email);
+        if (owner && owner.id !== agent.id) {
+          return reply.code(409).send({ ok: false, error: '该邮箱已被其他数字员工绑定', code: 'EMAIL_TAKEN' });
+        }
+      }
+      patch.email = email;
+    }
+    updateAgent(db, params.id, patch);
     audit(db, {
       actor: `admin@${request.ip}`,
       action: 'agent.update',
       target: params.id,
-      detail: JSON.stringify(parsed.data),
+      detail: JSON.stringify(patch),
     });
-    return { ok: true };
+    return { ok: true, email: patch.email ?? agent.email };
   });
 
   // 强制下线（撤销设备令牌，换机 / 离职 / 异常处置）

@@ -1,7 +1,7 @@
 import type { EnrollPollResponse } from '@staff-agent/shared';
 import type { Config } from '../config.js';
 import type { Db } from '../db/client.js';
-import { createAgent, findAgentById, findAgentByOpenId, updateAgent } from '../domain/agents.js';
+import { createAgent, findAgentByEmail, findAgentById, findAgentByOpenId, normalizeEmail, updateAgent } from '../domain/agents.js';
 import { bindDeviceToAgent, findDeviceById, revokeOtherDevices, setDeviceToken, type Device } from '../domain/devices.js';
 import { consumeEnrollCode, findEnrollRecord, setPendingToken, takePendingToken, type EnrollRecord } from '../domain/enroll.js';
 import type { FeishuPort, IncomingMessage } from '../feishu/client.js';
@@ -111,11 +111,28 @@ export class EnrollService {
    * 绑定后补齐飞书姓名与头像。
    * 已绑定过的人也重新拉一次：管理员刚开通通讯录权限时，重登就能把名字头像补上。
    */
+  /** 绑定回调里顺手带上的邮箱：仅在该 Agent 还没有邮箱且未被他人占用时写入。 */
+  private applyEmailIfEmpty(agentId: string, email: string | null | undefined): void {
+    if (!email) return;
+    const normalized = normalizeEmail(email);
+    if (!normalized.includes('@')) return;
+    const agent = findAgentById(this.db, agentId);
+    if (!agent || agent.email) return;
+    const owner = findAgentByEmail(this.db, normalized);
+    if (owner && owner.id !== agentId) {
+      this.logger.warn({ agentId, email: normalized }, '邮箱已被其他 Agent 绑定，跳过写入');
+      return;
+    }
+    updateAgent(this.db, agentId, { email: normalized });
+  }
+
   private async finalizeWithProfile(
     context: BindContext,
     openId: string,
+    email?: string | null,
   ): Promise<{ agentId: string; agentName: string }> {
     const result = this.finalize(context, openId);
+    this.applyEmailIfEmpty(result.agentId, email);
     await syncAgentProfileSafely(this.db, this.client, result.agentId, this.logger);
     const agent = findAgentById(this.db, result.agentId);
     return { agentId: result.agentId, agentName: agent?.name ?? result.agentName };
@@ -147,11 +164,11 @@ export class EnrollService {
    * @param code 6 位绑定码
    * @param openId 飞书 open_id
    */
-  async bindByCode(code: string, openId: string): Promise<BindOutcome> {
+  async bindByCode(code: string, openId: string, email?: string | null): Promise<BindOutcome> {
     try {
       const checked = this.check(code, openId);
       if (!checked.ok) return { ok: false, message: checked.message };
-      const result = await this.finalizeWithProfile(checked.context, openId);
+      const result = await this.finalizeWithProfile(checked.context, openId, email);
       return {
         ok: true,
         agentName: result.agentName,

@@ -239,6 +239,15 @@ CREATE INDEX idx_skill_downloads_version ON skill_downloads (version_id, created
   { version: 7, name: 'group-task-protocol', sql: CHAT_STREAM_V7_SQL + '\n' + TASK_SQL },
   { version: 8, name: 'task-image-references', sql: CHAT_IMAGE_SQL },
   { version: 9, name: 'single-active-task-followups', sql: SINGLE_TASK_SQL },
+  {
+    version: 10,
+    name: 'agent-email',
+    // 飞书绑定本身不带邮箱，平台补充邮箱映射（统一存小写），供后台维护与 CLI 按前缀查询 open_id。
+    sql: `
+ALTER TABLE agents ADD COLUMN email TEXT;
+CREATE UNIQUE INDEX idx_agents_email ON agents (email) WHERE email IS NOT NULL;
+`,
+  },
 ];
 
 /**

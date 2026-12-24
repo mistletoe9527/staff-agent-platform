@@ -15,7 +15,7 @@ import {
 import type { Config } from '../config.js';
 import type { Db } from '../db/client.js';
 import { findActiveDeviceByAgent, findDeviceByTokenHash, touchDevice, upsertDevice, type Device } from '../domain/devices.js';
-import { findAgentById, updateAgent } from '../domain/agents.js';
+import { findAgentByEmailPrefix, findAgentById, updateAgent } from '../domain/agents.js';
 import { createEnrollCode } from '../domain/enroll.js';
 import { ackRun, finishRun, type Run, type RunRow } from '../domain/runs.js';
 import { assignment, getTask } from '../domain/tasks.js';
@@ -178,6 +178,24 @@ export function registerBridgeRoutes(app: FastifyInstance, deps: BridgeRouteDeps
     } catch (error) {
       return taskError(error, reply);
     }
+  });
+
+  // 按邮箱前缀查询飞书绑定的 open_id（客户端 CLI 使用），多个匹配固定取第一个
+  app.get('/api/bridge/open-id', async (request, reply) => {
+    const device = authenticate(request, db);
+    if (!device) return unauthorized(reply, '设备令牌无效');
+    const query = request.query as { email?: string };
+    const prefix = typeof query.email === 'string' ? query.email.trim() : '';
+    if (!prefix || prefix.length > 254) {
+      return reply.code(400).send({ ok: false, code: 'INVALID_EMAIL', error: '请提供邮箱或邮箱前缀' });
+    }
+    const agent = findAgentByEmailPrefix(db, prefix);
+    if (!agent || !agent.email) {
+      return reply
+        .code(404)
+        .send({ ok: false, code: 'EMAIL_NOT_FOUND', error: '没有找到匹配该邮箱的飞书绑定 open_id' });
+    }
+    return { ok: true, openId: agent.feishuOpenId, email: agent.email };
   });
 
   // 注册设备并生成绑定码（无需认证：此时还没有令牌）

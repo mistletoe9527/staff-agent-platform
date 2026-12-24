@@ -12,7 +12,7 @@
     "build": "pnpm -r build",
     "dev": "pnpm --filter @staff-agent/platform dev",
     "dev:web": "pnpm --filter @staff-agent/web dev",
-    "test": "node --import tsx --test apps/platform/test/stream.test.ts apps/platform/test/tasks.test.ts apps/platform/test/images.test.ts packages/bridge/test/tasks.test.ts packages/bridge/test/roundtrip.test.ts",
+    "test": "node --import tsx --test apps/platform/test/stream.test.ts apps/platform/test/tasks.test.ts apps/platform/test/images.test.ts apps/platform/test/email.test.ts packages/bridge/test/tasks.test.ts packages/bridge/test/roundtrip.test.ts",
     "typecheck": "pnpm -r typecheck",
     "db:migrate": "pnpm --filter @staff-agent/platform migrate",
     "bridge": "pnpm --filter @staff-agent/bridge dev",

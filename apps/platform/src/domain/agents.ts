@@ -15,6 +15,7 @@ export interface AgentRow {
   cwd: string | null;
   description: string | null;
   feishu_avatar: string | null;
+  email: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -37,6 +38,8 @@ export interface Agent {
   description: string | null;
   /** 飞书头像 URL（绑定 / 手动同步时拉取，无权限时为空） */
   feishuAvatarUrl: string | null;
+  /** 邮箱（统一小写）：平台补充的身份映射，供后台维护与 CLI 按前缀查询 open_id */
+  email: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -55,6 +58,7 @@ function toAgent(row: AgentRow): Agent {
     cwd: row.cwd,
     description: row.description,
     feishuAvatarUrl: row.feishu_avatar ?? null,
+    email: row.email ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -75,6 +79,38 @@ export function findAgentByOpenId(db: Db, openId: string): Agent | null {
 /** 通过 ID 查询 Agent。 */
 export function findAgentById(db: Db, id: string): Agent | null {
   const row = db.prepare('SELECT * FROM agents WHERE id = ?').get(id) as unknown as AgentRow | undefined;
+  return row ? toAgent(row) : null;
+}
+
+/** 邮箱统一归一化：去空格并转小写，保证前缀匹配与唯一约束不受大小写影响。 */
+export function normalizeEmail(value: string): string {
+  return value.trim().toLowerCase();
+}
+
+/** 通过邮箱精确查询 Agent（仅主 Agent）。 */
+export function findAgentByEmail(db: Db, email: string): Agent | null {
+  const row = db
+    .prepare('SELECT * FROM agents WHERE is_primary = 1 AND email = ?')
+    .get(normalizeEmail(email)) as unknown as AgentRow | undefined;
+  return row ? toAgent(row) : null;
+}
+
+/**
+ * 按邮箱前缀查询已绑定飞书的 Agent。
+ * 多个匹配时固定取第一个：精确命中优先，其次按绑定时间/入库顺序，保证结果可复现。
+ */
+export function findAgentByEmailPrefix(db: Db, prefix: string): Agent | null {
+  const normalized = normalizeEmail(prefix);
+  if (!normalized) return null;
+  const escaped = normalized.replace(/[\\%_]/g, '\\$&');
+  const row = db
+    .prepare(
+      `SELECT * FROM agents
+        WHERE is_primary = 1 AND email IS NOT NULL AND email LIKE ? ESCAPE '\\'
+        ORDER BY CASE WHEN email = ? THEN 0 ELSE 1 END, created_at ASC, rowid ASC
+        LIMIT 1`,
+    )
+    .get(`${escaped}%`, normalized) as unknown as AgentRow | undefined;
   return row ? toAgent(row) : null;
 }
 
@@ -139,6 +175,7 @@ export function createAgent(
     cwd: input.cwd ?? null,
     description: input.description ?? null,
     feishuAvatarUrl: null,
+    email: null,
     createdAt: now,
     updatedAt: now,
   };
@@ -156,6 +193,7 @@ export function updateAgent(
     deviceId?: string | null;
     feishuName?: string | null;
     feishuAvatarUrl?: string | null;
+    email?: string | null;
   },
 ): void {
   const fields: string[] = [];
@@ -187,6 +225,10 @@ export function updateAgent(
   if (patch.feishuAvatarUrl !== undefined) {
     fields.push('feishu_avatar = ?');
     values.push(patch.feishuAvatarUrl);
+  }
+  if (patch.email !== undefined) {
+    fields.push('email = ?');
+    values.push(patch.email === null ? null : normalizeEmail(patch.email));
   }
   if (fields.length === 0) return;
   fields.push('updated_at = ?');

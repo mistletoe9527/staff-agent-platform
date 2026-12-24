@@ -155,6 +155,31 @@ program
   });
 
 program
+  .command('open-id <email>')
+  .alias('openid')
+  .alias('lookup-open-id')
+  .description('按邮箱前缀查询已绑定飞书的 open_id（多个匹配取第一个）')
+  .option('--json', '输出完整 JSON（包含匹配到的邮箱）')
+  .action(async (email: string, options: { json?: boolean }) => {
+    try {
+      const config = readConfig();
+      if (!config) {
+        log('error', '尚未登录，请先运行 sa login --platform <url>');
+        process.exitCode = 1;
+        return;
+      }
+      const api = new PlatformApi(config.platformUrl, config.deviceToken);
+      const result = await api.resolveOpenId(email);
+      process.stdout.write(
+        options.json ? `${JSON.stringify({ ok: true, openId: result.openId, email: result.email })}\n` : `${result.openId}\n`,
+      );
+    } catch (error) {
+      log('error', '查询 open_id 失败', { error: errorText(error) });
+      process.exitCode = 1;
+    }
+  });
+
+program
   .command('status')
   .description('查看登录与运行状态')
   .action(async () => {

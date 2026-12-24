@@ -37,6 +37,8 @@ export interface FeishuProfile {
   name: string | null;
   /** 头像 URL，优先 240px */
   avatarUrl: string | null;
+  /** 企业邮箱或个人邮箱（飞书返回时可用） */
+  email: string | null;
 }
 
 /** 飞书接口报错的归一化结果：带上原始 code/msg 与可执行的排查建议。 */
@@ -294,6 +296,8 @@ export class FeishuClient implements FeishuPort {
         data?: {
           user?: {
             name?: string;
+            email?: string;
+            enterprise_email?: string;
             avatar?: { avatar_240?: string; avatar_72?: string; avatar_origin?: string } | null;
           };
         };
@@ -301,8 +305,10 @@ export class FeishuClient implements FeishuPort {
       const user = response.data?.user;
       const name = user?.name?.trim() || null;
       const avatarUrl = user?.avatar?.avatar_240 ?? user?.avatar?.avatar_72 ?? user?.avatar?.avatar_origin ?? null;
-      if (!name && !avatarUrl) return { profile: null, error: null };
-      return { profile: { name, avatarUrl }, error: null };
+      const rawEmail = user?.enterprise_email?.trim() || user?.email?.trim() || null;
+      const email = rawEmail && rawEmail.includes('@') ? rawEmail.toLowerCase() : null;
+      if (!name && !avatarUrl && !email) return { profile: null, error: null };
+      return { profile: { name, avatarUrl, email }, error: null };
     } catch (error) {
       // SDK 抛的是 axios 错误：业务码在 response.data.code/msg 里
       const data = (error as { response?: { data?: { code?: number; msg?: string } } })?.response?.data;

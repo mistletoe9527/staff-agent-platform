@@ -70,6 +70,24 @@ export function AgentsPage({
     }
   };
 
+  const editEmail = async (agent: AgentView): Promise<void> => {
+    const input = window.prompt(
+      `「${agent.name}」的邮箱（留空表示清除；CLI 可按邮箱前缀查询 open_id）`,
+      agent.email ?? '',
+    );
+    if (input === null) return;
+    const email = input.trim().toLowerCase() || null;
+    setBusyId(agent.id);
+    try {
+      await api.updateAgent(agent.id, { email });
+      load();
+    } catch (mutationError) {
+      setError(handleAuthError(mutationError, onUnauthorized));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const editDescription = async (agent: AgentView): Promise<void> => {
     const description = window.prompt(
       `「${agent.name}」的工作区描述（留空表示清除，客户端会按目录重新生成）`,
@@ -195,7 +213,10 @@ export function AgentsPage({
                       {agent.name} · {agent.id}
                     </div>
                   </td>
-                  <td className="mono small">{agent.feishuOpenId}</td>
+                  <td>
+                    <div className="mono small">{agent.feishuOpenId}</div>
+                    <div className="cell-sub">{agent.email ?? <span className="muted">未绑定邮箱</span>}</div>
+                  </td>
                   <td>
                     <div className="mono small">{agent.cwd ?? <span className="muted">未上报目录</span>}</div>
                     <div className="cell-sub">{agent.description ?? '未上报职责说明'}</div>
@@ -230,6 +251,9 @@ export function AgentsPage({
                       </button>
                       <button className="link" disabled={busyId === agent.id} onClick={() => void rename(agent)}>
                         改名
+                      </button>
+                      <button className="link" disabled={busyId === agent.id} onClick={() => void editEmail(agent)}>
+                        改邮箱
                       </button>
                       <button
                         className="link"

@@ -39,7 +39,7 @@ export class FeishuOAuth {
    * 用授权 code 换取 open_id 与姓名。
    * @returns 失败返回 null，调用方展示可读错误页
    */
-  async exchange(code: string): Promise<{ openId: string; name: string | null } | null> {
+  async exchange(code: string): Promise<{ openId: string; name: string | null; email: string | null } | null> {
     // 绑定回调与员工登录共用同一个换码逻辑：只要飞书应用凭证可用即可，
     // 不要求配置绑定专用的 FEISHU_OAUTH_REDIRECT_URI。
     if (!this.config.feishuReady) return null;
@@ -69,14 +69,16 @@ export class FeishuOAuth {
       });
       const infoPayload = (await infoResponse.json()) as {
         code?: number;
-        data?: { open_id?: string; name?: string };
+        data?: { open_id?: string; name?: string; email?: string; enterprise_email?: string };
       };
       const openId = infoPayload.data?.open_id;
       if (!openId) {
         this.logger.warn({ code: infoPayload.code }, '飞书 OAuth 获取用户信息失败');
         return null;
       }
-      return { openId, name: infoPayload.data?.name ?? null };
+      const rawEmail = infoPayload.data?.enterprise_email?.trim() || infoPayload.data?.email?.trim() || null;
+      const email = rawEmail && rawEmail.includes('@') ? rawEmail.toLowerCase() : null;
+      return { openId, name: infoPayload.data?.name ?? null, email };
     } catch (error) {
       this.logger.error({ err: String(error) }, '飞书 OAuth 请求异常');
       return null;

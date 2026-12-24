@@ -8,6 +8,7 @@ import { RunsPage } from './pages/Runs.js';
 import { SkillsPage } from './pages/Skills.js';
 import { LoginPage } from './pages/Login.js';
 import { Spinner } from './components/Common.js';
+import { EmailModal } from './components/EmailModal.js';
 
 /** 路由种类。用 hash 路由，避免引入 router 依赖。 */
 export type Route =
@@ -59,6 +60,8 @@ function signedOut(feishuLoginReady: boolean): MeResponse {
  */
 export function App(): React.JSX.Element {
   const [me, setMe] = useState<MeResponse | null>(null);
+  const [myEmail, setMyEmail] = useState<string | null>(null);
+  const [emailModal, setEmailModal] = useState(false);
   const [route, navigate] = useRoute();
 
   const checkSession = useCallback(async (): Promise<void> => {
@@ -85,6 +88,19 @@ export function App(): React.JSX.Element {
   }, [handleUnauthorized]);
 
   const viewer = me?.authenticated ? me.user : null;
+  const employeeOpenId = viewer?.kind === 'employee' ? viewer.openId : null;
+
+  useEffect(() => {
+    if (!employeeOpenId) {
+      setMyEmail(null);
+      setEmailModal(false);
+      return;
+    }
+    api
+      .myEmail()
+      .then((result) => setMyEmail(result.email))
+      .catch(() => setMyEmail(null));
+  }, [employeeOpenId]);
 
   // 员工只能进 Skill 广场，手改 hash 也拉回来
   useEffect(() => {
@@ -159,6 +175,16 @@ export function App(): React.JSX.Element {
             <span className="dot online" />
             <span className="small">{viewer.name}</span>
           </div>
+          {employeeOpenId && (
+            <>
+              <div className="cell-sub mono" title={myEmail ?? undefined}>
+                {myEmail ?? '未绑定邮箱'}
+              </div>
+              <button className="nav-item ghost" onClick={() => setEmailModal(true)}>
+                {myEmail ? '修改邮箱' : '绑定邮箱'}
+              </button>
+            </>
+          )}
           <button className="nav-item ghost" onClick={() => void logout()}>
             退出登录
           </button>
@@ -186,6 +212,17 @@ export function App(): React.JSX.Element {
           <SkillsPage user={viewer} onUnauthorized={handleUnauthorized} />
         )}
       </main>
+      {emailModal && employeeOpenId && (
+        <EmailModal
+          currentEmail={myEmail}
+          onClose={() => setEmailModal(false)}
+          onSaved={(email) => {
+            setMyEmail(email);
+            setEmailModal(false);
+          }}
+          onUnauthorized={handleUnauthorized}
+        />
+      )}
     </div>
   );
 }

@@ -76,7 +76,7 @@ export function registerBindRoutes(app: FastifyInstance, deps: BindRouteDeps): v
       if (!identity) {
         return reply.type('text/html; charset=utf-8').send(errorPage('飞书授权失败，请重新扫码。'));
       }
-      const outcome = await enroll.bindByCode(query.state, identity.openId);
+      const outcome = await enroll.bindByCode(query.state, identity.openId, identity.email);
       if (!outcome.ok) {
         return reply.type('text/html; charset=utf-8').send(errorPage(outcome.message));
       }

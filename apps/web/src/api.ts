@@ -102,8 +102,17 @@ export const api = {
     const suffix = params.toString() ? `?${params.toString()}` : '';
     return request<{ items: AgentView[] }>(`/api/admin/agents${suffix}`);
   },
-  updateAgent: (id: string, patch: { name?: string; status?: AgentStatus; description?: string | null }) =>
-    request<{ ok: true }>(`/api/admin/agents/${id}`, { method: 'PATCH', body: JSON.stringify(patch) }),
+  updateAgent: (
+    id: string,
+    patch: { name?: string; status?: AgentStatus; description?: string | null; email?: string | null },
+  ) => request<{ ok: true; email?: string | null }>(`/api/admin/agents/${id}`, { method: 'PATCH', body: JSON.stringify(patch) }),
+  myEmail: () =>
+    request<{ ok: true; openId: string; email: string | null; agentBound: boolean }>('/api/profile/email'),
+  updateMyEmail: (email: string | null) =>
+    request<{ ok: true; email: string | null }>('/api/profile/email', {
+      method: 'PUT',
+      body: JSON.stringify({ email }),
+    }),
   kick: (id: string) =>
     request<{ ok: true; revoked: number }>(`/api/admin/agents/${id}/kick`, { method: 'POST' }),
   deleteAgent: (id: string, name: string) =>

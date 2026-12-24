@@ -199,6 +199,7 @@ sa agents update 前端 --ai-description   # 目录变了，重新生成职责�
 sa agents remove 前端                    # 删除工作区（只删本机配置，工作目录保留）
 
 # 其他
+sa open-id <邮箱或前缀>   # 按邮箱前缀查询已绑定飞书的 open_id（多个匹配取第一个，--json 输出完整结果）
 sa status     # 登录状态、运行时版本、进程
 sa doctor     # 检查 pi / claude / codex 与平台连通性
 sa logs       # 查看日志文件路径（~/.staff-agent/logs/bridge.log）
@@ -323,6 +324,7 @@ sa stop
 | POST | `/api/bridge/runs/:id/ack` | Bearer | 认领确认，刷新租约 |
 | POST | `/api/bridge/runs/:id/steps` | Bearer | 批量上报步骤（幂等） |
 | POST | `/api/bridge/runs/:id/report` | Bearer | 上报终态、结果、用量、运行时 session、实际执行目录 `cwd` |
+| GET | `/api/bridge/open-id?email=<前缀>` | Bearer | 按邮箱前缀查询飞书 open_id（多个匹配取第一个） |
 | GET | `/api/health` | 无 | 健康检查 |
 
 **没有独立心跳接口**：长轮询本身就是心跳。`poll` 请求体携带 `state`（idle/busy）与 `activeRuns`，平台据此判断在线与忙闲，少一条链路就少一处状态不一致。
@@ -331,7 +333,7 @@ sa stop
 
 | 表 | 说明 |
 |---|---|
-| `agents` | 飞书人 ↔ Agent：平台只存主 Agent（`is_primary = 1`），`cwd`/`description` 由网关心跳上报；工作区在员工本机 |
+| `agents` | 飞书人 ↔ Agent：平台只存主 Agent（`is_primary = 1`），`cwd`/`description` 由网关心跳上报；工作区在员工本机；`email` 为平台补充的邮箱映射，可在员工侧边栏或后台 Agent 列表绑定/修改 |
 | `devices` | 设备、机器指纹、令牌哈希、最近心跳、忙闲状态 |
 | `enroll_codes` | 绑定码哈希、过期时间、一次性 token 中转列 |
 | `conversations` | Agent + 飞书会话 + thread → 运行时 sessionRef（多轮续聊） |

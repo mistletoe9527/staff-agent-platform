@@ -1,5 +1,5 @@
 import type { Db } from '../db/client.js';
-import { findAgentById, updateAgent, type Agent } from '../domain/agents.js';
+import { findAgentByEmail, findAgentById, normalizeEmail, updateAgent, type Agent } from '../domain/agents.js';
 import type { FeishuApiError, FeishuPort } from '../feishu/client.js';
 import { errorText, type Logger } from '../util/logger.js';
 
@@ -33,13 +33,20 @@ export async function syncAgentProfile(
     return { agent, error };
   }
 
-  const patch: { feishuName?: string | null; feishuAvatarUrl?: string | null; name?: string } = {};
+  const patch: { feishuName?: string | null; feishuAvatarUrl?: string | null; name?: string; email?: string } = {};
   if (profile.name) {
     patch.feishuName = profile.name;
     // 主 Agent 的显示名直接跟着飞书姓名走；子 Agent（工作区）的名字是用户起的，不动
     if (agent.isPrimary) patch.name = profile.name;
   }
   if (profile.avatarUrl) patch.feishuAvatarUrl = profile.avatarUrl;
+  // 只自动补空邮箱，不覆盖管理员或员工手工设置的邮箱；邮箱已被他人占用则跳过
+  if (profile.email && !agent.email) {
+    const normalized = normalizeEmail(profile.email);
+    const owner = findAgentByEmail(db, normalized);
+    if (!owner || owner.id === agent.id) patch.email = normalized;
+    else logger.warn({ agentId: agent.id, email: normalized }, '飞书邮箱已被其他 Agent 绑定，跳过自动同步');
+  }
   if (Object.keys(patch).length === 0) return { agent, error: null };
 
   updateAgent(db, agent.id, patch);
